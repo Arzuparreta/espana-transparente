@@ -18,50 +18,36 @@ Usage:
 
 import argparse
 import json
-import subprocess
-import time
+import re
 from datetime import datetime, timezone
 
 import psycopg2.extras
 
 from common.db import get_pg_conn
+from congreso.directory import CONGRESO_BASE
+from congreso.transport import fetch
 
-# The JSON URL pattern includes a timestamp that changes daily.
-# We can discover the latest URL from the opendata page, or use the base URL
-# and let curl follow redirects. The current timestamp is in the filename.
-OPENDATA_BASE = "https://www.congreso.es/webpublica/opendata/diputados"
-OPENDATA_JSON = f"{OPENDATA_BASE}/docacteco__"
-
-UA = "Mozilla/5.0 (compatible; AccionHumana/1.0)"
+OPENDATA_PAGE = f"{CONGRESO_BASE}/es/opendata/diputados"
 
 
 def _discover_latest_url() -> str:
     """Find the current docacteco JSON URL by scraping the opendata page."""
-    from congreso.iniciativas import curl_text
-    html = curl_text("https://www.congreso.es/es/opendata/diputados")
-    # Find the JSON link for docacteco
-    import re
+    html = fetch(OPENDATA_PAGE).decode("utf-8")
     match = re.search(r'(/webpublica/opendata/diputados/docacteco__\d+\.json)', html)
-    if match:
-        return f"https://www.congreso.es{match.group(1)}"
-    # Fallback: try today's date pattern
-    today = datetime.now().strftime("%Y%m%d")
-    return f"{OPENDATA_JSON}{today}050233.json"
+    if not match:
+        raise RuntimeError(f"Congress has no economic interests JSON link at {OPENDATA_PAGE}")
+    return f"{CONGRESO_BASE}{match.group(1)}"
 
 
 def fetch_json(url: str) -> list[dict]:
     """Download and parse the docacteco JSON."""
-    result = subprocess.run(
-        ["curl", "-sL", "--max-time", "30", "-H", f"User-Agent: {UA}", url],
-        capture_output=True, text=True, timeout=35,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"curl failed: {result.stderr}")
+    body = fetch(url)
     try:
-        data = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        # Try with a broader URL
-        raise RuntimeError(f"Failed to parse JSON from {url}")
+        data = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Failed to parse JSON from {url}") from exc
+    if not isinstance(data, list):
+        raise RuntimeError(f"Unexpected declaration records format in {url}")
     return data
 
 
@@ -74,6 +60,11 @@ def normalize_name(name: str) -> str:
 
 
 def run(dry_run: bool = False) -> None:
+    url = _discover_latest_url()
+    print(f"Fetching docacteco from: {url}")
+    records = fetch_json(url)
+    print(f"Downloaded {len(records)} activity records")
+
     conn = get_pg_conn()
     cur = conn.cursor()
 
@@ -90,19 +81,6 @@ def run(dry_run: bool = False) -> None:
         "WHERE cod_parlamentario IS NOT NULL ORDER BY full_name"
     )
     politicians = {row[2]: (row[0], row[1]) for row in cur.fetchall()}
-
-    # Discover and fetch the latest JSON
-    url = _discover_latest_url()
-    print(f"Fetching docacteco from: {url}")
-    try:
-        records = fetch_json(url)
-    except RuntimeError as exc:
-        print(f"ERROR: {exc}")
-        cur.close()
-        conn.close()
-        return
-
-    print(f"Downloaded {len(records)} activity records")
 
     # Group by deputy name
     deputy_activities: dict[str, list[dict]] = {}

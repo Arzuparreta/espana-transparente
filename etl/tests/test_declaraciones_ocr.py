@@ -1,5 +1,10 @@
+import sys
+from unittest.mock import Mock
+
 import pytest
 
+from congreso import declaraciones_ocr
+from congreso.transport import CongressHTTPError
 from congreso.declaraciones_ocr import (
     _require_ocr_runtime,
     _resume_filter,
@@ -40,13 +45,14 @@ def test_source_filter_for_all_targets_both_declaration_pdf_families():
     assert params == ["%docbienes%", "%docacteco%"]
 
 
-def test_resume_filter_uses_processed_marker_and_skips_failures_by_default():
+def test_resume_filter_retries_download_failures_and_skips_other_failures_by_default():
     clause = _resume_filter(retry_failed=False)
 
     assert "raw_data->>'ocr_processed_at' IS NULL" in clause
     assert "raw_data->>'ocr_preview'" not in clause
     assert "ocr_status" in clause
     assert "failed" in clause
+    assert "ocr_error' = 'download_failed'" in clause
 
 
 def test_resume_filter_can_retry_failed_records():
@@ -77,6 +83,42 @@ def test_ocr_failure_preserves_existing_payload_and_records_attempt():
     assert merged["ocr_status"] == "failed"
     assert merged["ocr_error"] == "download_failed"
     assert "ocr_attempted_at" in merged
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [(403, "download_failed"), (404, "document_missing")],
+)
+def test_ocr_distinguishes_source_outage_from_missing_document(monkeypatch, code, status):
+    url = "https://www.congreso.es/docbienes.pdf"
+    monkeypatch.setattr(declaraciones_ocr, "fetch", Mock(side_effect=CongressHTTPError(code, url)))
+    row = ("declaration", "deputy", None, url, {})
+
+    processed = declaraciones_ocr._process_one(row, reader=None)
+
+    assert processed["status"] == status
+    assert processed["raw_data"]["ocr_error"] == status
+
+
+def test_all_pdf_downloads_failing_marks_the_batch_as_failed(monkeypatch):
+    conn = Mock()
+    row = ("declaration", "deputy", None, "https://www.congreso.es/docbienes.pdf", {})
+    conn.cursor.return_value.fetchall.return_value = [row]
+    monkeypatch.setattr(declaraciones_ocr, "get_pg_conn", lambda: conn)
+    monkeypatch.setattr(declaraciones_ocr, "_require_ocr_runtime", Mock())
+    monkeypatch.setattr(declaraciones_ocr, "_process_one", Mock(return_value={
+        "id": row[0], "status": "download_failed",
+        "raw_data": {"ocr_error": "download_failed"}, "error": "HTTP 403",
+    }))
+    monkeypatch.setitem(sys.modules, "torch", Mock())
+    monkeypatch.setitem(sys.modules, "easyocr", Mock())
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.setenv("MKL_NUM_THREADS", "1")
+
+    with pytest.raises(RuntimeError, match="PDF downloads failed for all 1 declarations"):
+        declaraciones_ocr.run(resume=True, limit=1, workers=1)
+
+    conn.commit.assert_called_once()
 
 
 def test_ocr_memory_envelope_is_bounded():

@@ -20,13 +20,13 @@ Usage:
 
 import argparse
 import re
-import subprocess
 import time
 from datetime import datetime, timezone
 
 import psycopg2.extras
 
 from common.db import get_pg_conn
+from congreso.transport import CongressHTTPError, fetch
 
 CONGRESO_BASE = "https://www.congreso.es"
 FICHA_URL = (
@@ -37,7 +37,6 @@ FICHA_URL = (
 )
 ACTIVIDADES_URL = f"{CONGRESO_BASE}/docinte/registro_intereses_diputado_{{cod}}.pdf"
 
-UA = "Mozilla/5.0 (compatible; AccionHumana/1.0)"
 REQUEST_DELAY = 1.5  # seconds between deputies — Congress rate-limits
 
 DECLARATION_PATH_RE = re.compile(
@@ -56,35 +55,19 @@ KIND_LABEL = {
 
 
 def curl_text(url: str) -> str:
-    try:
-        result = subprocess.run(
-            ["curl", "-sL", "-H", f"User-Agent: {UA}", url],
-            capture_output=True, text=True, timeout=30,
-        )
-    except subprocess.TimeoutExpired as exc:
-        # The caller skips a deputy on RuntimeError, but TimeoutExpired is not
-        # one, so a single slow response from congreso.es used to abort the whole
-        # 350-deputy run. It stalls under rate limiting, which is exactly when
-        # finishing the rest matters.
-        raise RuntimeError(f"timed out after 30s: {url}") from exc
-    if result.returncode != 0:
-        raise RuntimeError(f"curl failed: {result.stderr}")
-    return result.stdout
+    return fetch(url).decode("utf-8")
 
 
 def check_actividades_url(cod: str) -> str | None:
     """Return the actividades PDF URL if it exists for this deputy, else None."""
     url = ACTIVIDADES_URL.format(cod=cod)
-    result = subprocess.run(
-        ["curl", "-sI", "--max-time", "15", "-H", f"User-Agent: {UA}", url],
-        capture_output=True, text=True, timeout=20,
-    )
-    if result.returncode != 0:
-        return None
-    first_line = result.stdout.splitlines()[0] if result.stdout else ""
-    if any(f" {code} " in first_line for code in ("200", "302")):
-        return url
-    return None
+    try:
+        fetch(url, method="HEAD", timeout=15)
+    except CongressHTTPError as exc:
+        if exc.status in {404, 410}:
+            return None
+        raise
+    return url
 
 
 def cod_from_photo_url(photo_url: str | None) -> str | None:
@@ -199,7 +182,12 @@ def run(
         # Actividades: single deterministic URL per deputy, updated in-place
         if not skip_actividades:
             time.sleep(REQUEST_DELAY)
-            act_url = check_actividades_url(cod)
+            try:
+                act_url = check_actividades_url(cod)
+            except RuntimeError as exc:
+                fetch_errors += 1
+                print(f"ACTIVIDADES FETCH ERROR: {exc}")
+                act_url = None
             if act_url:
                 actividades_found += 1
                 payload = {

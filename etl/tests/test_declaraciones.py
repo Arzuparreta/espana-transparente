@@ -54,25 +54,23 @@ def test_empty_html_yields_no_declarations():
     assert parse_declarations("<html><body>nada que ver</body></html>") == []
 
 
-def test_curl_timeout_becomes_a_skippable_error(monkeypatch):
-    """A slow deputy page must not abort the whole run.
-
-    The loop skips a deputy on RuntimeError, but subprocess.TimeoutExpired is
-    not one, so one stalled request used to kill a 350-deputy run 233 deputies
-    in — and congreso.es stalls exactly when it is rate-limiting us.
-    """
-    import subprocess
-
+def test_activities_check_distinguishes_missing_pdf_from_outage(monkeypatch):
     import pytest
 
-    from src.congreso import declaraciones as mod
+    from congreso import declaraciones as mod
+    from congreso.transport import CongressHTTPError
 
-    def _timeout(*a, **kw):
-        raise subprocess.TimeoutExpired(cmd="curl", timeout=30)
+    def reject(status):
+        def fetch(url, **kwargs):
+            assert kwargs["method"] == "HEAD"
+            raise CongressHTTPError(status, url)
+        monkeypatch.setattr(mod, "fetch", fetch)
 
-    monkeypatch.setattr(subprocess, "run", _timeout)
-    with pytest.raises(RuntimeError, match="timed out"):
-        mod.curl_text("https://www.congreso.es/whatever")
+    reject(404)
+    assert mod.check_actividades_url("123") is None
+    reject(403)
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        mod.check_actividades_url("123")
 
 
 def test_a_mostly_blocked_run_is_not_a_success():

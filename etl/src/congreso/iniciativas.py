@@ -14,7 +14,6 @@ import argparse
 import html
 import json
 import re
-import subprocess
 import time
 import unicodedata
 from datetime import datetime, timezone
@@ -25,10 +24,10 @@ import psycopg2.extras
 from common.db import get_pg_conn
 from common.etl_runs import finish_run, start_run
 from common.utils import normalize_name, search_display_name
+from congreso.transport import fetch
 
 CONGRESO_BASE = "https://www.congreso.es"
 OPENDATA_PAGE = f"{CONGRESO_BASE}/es/opendata/iniciativas"
-UA = "Mozilla/5.0 (compatible; AccionHumana/1.0)"
 REQUEST_DELAY = 1.5  # Congress rate-limits; keep this aligned with CLAUDE.md.
 
 INGESTED_DATASETS = {
@@ -61,32 +60,8 @@ PERSON_GROUP_ACRONYMS = {
 }
 
 
-CURL_ATTEMPTS = 3
-CURL_BACKOFF_SECONDS = 20
-
-
 def curl_text(url: str) -> str:
-    # congreso.es stalls for a while when it rate-limits a burst; a single
-    # timeout used to fail the whole weekly pipeline. Back off and retry,
-    # never faster than REQUEST_DELAY.
-    error = ""
-    for attempt in range(CURL_ATTEMPTS):
-        if attempt:
-            time.sleep(CURL_BACKOFF_SECONDS * attempt)
-        try:
-            result = subprocess.run(
-                ["curl", "-sS", "-L", "--max-time", "45", "-H", f"User-Agent: {UA}", url],
-                capture_output=True,
-                text=True,
-                timeout=50,
-            )
-        except subprocess.TimeoutExpired:
-            error = "timed out"
-            continue
-        if result.returncode == 0:
-            return result.stdout
-        error = result.stderr.strip()
-    raise RuntimeError(f"curl failed for {url} after {CURL_ATTEMPTS} attempts: {error}")
+    return fetch(url, timeout=45).decode("utf-8")
 
 
 def collapse_ws(value: Any) -> str | None:

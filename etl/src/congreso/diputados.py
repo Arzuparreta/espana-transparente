@@ -4,10 +4,10 @@ import argparse
 import csv
 import io
 import hashlib
-import subprocess
 import psycopg2.extras
 from common.db import get_pg_conn
 from congreso.directory import discover_active_csv_url, active_directory_index, normalize_name
+from congreso.transport import fetch
 
 LEGISLATURE_MAP = {
     "I": 1, "II": 2, "III": 3, "IV": 4, "V": 5,
@@ -138,19 +138,15 @@ def parse_date(d: str):
 
 def run(dry_run: bool = False):
     csv_url = discover_active_csv_url()
-    directory = active_directory_index()
     print(f"Fetching active deputies from: {csv_url}")
-    result = subprocess.run(
-        ["curl", "-sL", "-H", "User-Agent: Mozilla/5.0 (compatible; EspanaTransparente/1.0)", csv_url],
-        capture_output=True, text=True, timeout=30
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"curl failed: {result.stderr}")
-    reader = csv.DictReader(io.StringIO(result.stdout), delimiter=";")
-    # Strip BOM from first column name if present
-    if reader.fieldnames and reader.fieldnames[0].startswith('\ufeff'):
-        reader.fieldnames[0] = reader.fieldnames[0][1:]
-    diputados = list(reader)
+    body = fetch(csv_url).decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(body, newline=""), delimiter=";")
+    if "NOMBRE" not in (reader.fieldnames or []):
+        raise RuntimeError(f"El CSV de diputados activos no contiene la columna NOMBRE: {csv_url}")
+    diputados = [row for row in reader if (row.get("NOMBRE") or "").strip()]
+    if not diputados:
+        raise RuntimeError(f"El CSV de diputados activos no contiene diputados: {csv_url}")
+    directory = active_directory_index()
 
     print(f"Found {len(diputados)} deputies")
 
@@ -185,9 +181,6 @@ def run(dry_run: bool = False):
 
         for d in diputados:
             full_name = d.get("NOMBRE", "").strip()
-            if not full_name:
-                continue
-
             cid = congress_id_from_name(full_name)
             constituency = d.get("CIRCUNSCRIPCION", "").strip()
             formacion = d.get("FORMACIONELECTORAL", "").strip()

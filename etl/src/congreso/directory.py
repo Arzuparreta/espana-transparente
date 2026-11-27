@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import unicodedata
 from dataclasses import dataclass
+
+from congreso.transport import fetch
 
 CONGRESO_BASE = "https://www.congreso.es"
 OPENDATA_PAGE = f"{CONGRESO_BASE}/opendata/diputados"
@@ -21,8 +22,6 @@ SEARCH_DIPUTADOS_URL = (
     "?p_p_id=diputadomodule&p_p_lifecycle=2&p_p_state=normal&p_p_mode=view"
     "&p_p_resource_id=searchDiputados&p_p_cacheability=cacheLevelPage"
 )
-USER_AGENT = "Mozilla/5.0 (compatible; EspanaTransparente/1.0)"
-
 _ACTIVE_CSV_RE = re.compile(
     r'href="(?P<path>/webpublica/opendata/diputados/DiputadosActivos__\d+\.csv)"'
 )
@@ -41,23 +40,7 @@ class ActiveDeputyDirectoryEntry:
 
 
 def _curl(url: str, *, data: str | None = None) -> str:
-    cmd = ["curl", "-sL", "-H", f"User-Agent: {USER_AGENT}"]
-    if data is not None:
-        cmd.extend(
-            [
-                "-H",
-                "Content-Type: application/x-www-form-urlencoded; charset=UTF-8",
-                "-X",
-                "POST",
-                "--data",
-                data,
-            ]
-        )
-    cmd.append(url)
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if result.returncode != 0:
-        raise RuntimeError(f"curl failed for {url}: {result.stderr.strip()}")
-    return result.stdout
+    return fetch(url, data=data).decode("utf-8")
 
 
 def discover_active_csv_url() -> str:

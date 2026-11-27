@@ -1,5 +1,10 @@
 import json
+from unittest.mock import Mock
 
+import httpx
+import pytest
+
+from congreso import directory, transport
 from congreso.directory import discover_active_csv_url, fetch_active_directory, normalize_name
 
 
@@ -50,12 +55,34 @@ def test_non_json_response_names_the_rate_limit(monkeypatch):
     "Expecting value: line 1 column 1" gives no clue whether the endpoint moved
     or the IP was blocked — and only one of those is a code problem.
     """
-    import pytest
-
-    from src.congreso import directory as mod
-
     monkeypatch.setattr(
-        mod, "_curl", lambda *a, **kw: "<html><body>Forbidden</body></html>"
+        directory, "_curl", lambda *a, **kw: "<html><body>Forbidden</body></html>"
     )
     with pytest.raises(RuntimeError, match="rate-limiting"):
-        mod.fetch_active_directory()
+        directory.fetch_active_directory()
+
+
+def test_congress_http_retries_transport_errors_and_503(monkeypatch):
+    request = httpx.Request("GET", directory.OPENDATA_PAGE)
+    send = Mock(side_effect=[
+        httpx.ReadTimeout("stalled", request=request),
+        httpx.Response(503, request=request),
+        httpx.Response(200, request=request, content=b"official data"),
+    ])
+    sleep = Mock()
+    monkeypatch.setattr(transport.httpx, "request", send)
+    monkeypatch.setattr(transport.time, "sleep", sleep)
+
+    assert transport.fetch(directory.OPENDATA_PAGE) == b"official data"
+    assert send.call_count == 3
+    assert [call.args[0] for call in sleep.call_args_list] == [5, 10]
+
+
+def test_congress_403_fails_before_parsing_block_page(monkeypatch):
+    request = httpx.Request("GET", directory.OPENDATA_PAGE)
+    send = Mock(return_value=httpx.Response(403, request=request, text="<html>Access Denied</html>"))
+    monkeypatch.setattr(transport.httpx, "request", send)
+
+    with pytest.raises(RuntimeError, match=r"Congress returned HTTP 403.*opendata/diputados"):
+        discover_active_csv_url()
+    send.assert_called_once()

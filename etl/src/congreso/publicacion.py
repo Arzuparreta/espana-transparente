@@ -5,7 +5,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime,timezone
 from urllib.parse import urlencode,urljoin,urlparse
 from bs4 import BeautifulSoup
-from congreso.iniciativas import UA,REQUEST_DELAY,discover_current_sources,curl_text
+from congreso.iniciativas import REQUEST_DELAY,discover_current_sources,curl_text
+from congreso.transport import USER_AGENT, fetch
 VERSION='congress-xv-publications-v1'
 
 def sha(payload):return hashlib.sha256(payload).hexdigest()
@@ -73,7 +74,11 @@ def boe(payload,bid,document):
         **document)
 
 def fetch_bytes(url,limit=50_000_000):
-    r=subprocess.run(['curl','-fsSL','--connect-timeout','10','--max-time','45','--max-filesize',str(limit),'-H',f'User-Agent: {UA}',url],capture_output=True,check=True,timeout=50)
+    if url.startswith('https://www.congreso.es/'):
+        payload = fetch(url, timeout=45, max_bytes=limit)
+        time.sleep(REQUEST_DELAY)
+        return payload
+    r=subprocess.run(['curl','-fsSL','--connect-timeout','10','--max-time','45','--max-filesize',str(limit),'-H',f'User-Agent: {USER_AGENT}',url],capture_output=True,check=True,timeout=50)
     if len(r.stdout)>limit:raise ValueError('Publication response exceeds bounds')
     time.sleep(REQUEST_DELAY);return r.stdout
 

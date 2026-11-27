@@ -19,7 +19,6 @@ import argparse
 import os
 import re
 import shutil
-import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +30,7 @@ import psycopg2.extras
 from pdf2image import convert_from_path
 
 from common.db import get_pg_conn
+from congreso.transport import CongressHTTPError, fetch
 
 # ── Configuration ────────────────────────────────────────────────────────────
 
@@ -115,19 +115,17 @@ def _parse_amount(text: str) -> float | None:
 
 
 def _download_pdf(url: str, dest: Path) -> bool:
-    """Download a PDF, return True on success."""
+    """Download a PDF. Return False for a missing document and raise on source failures."""
     try:
-        result = subprocess.run(
-            [
-                "curl", "-sL", "--max-time", "30",
-                "-H", "User-Agent: Mozilla/5.0 (compatible; AccionHumana/1.0)",
-                "-o", str(dest), url,
-            ],
-            capture_output=True, text=True, timeout=35,
-        )
-        return result.returncode == 0 and dest.stat().st_size > 1000
-    except Exception:
-        return False
+        body = fetch(url)
+    except CongressHTTPError as exc:
+        if exc.status in {404, 410}:
+            return False
+        raise
+    if not body.startswith(b"%PDF-"):
+        raise RuntimeError(f"Congress did not return a PDF for {url}")
+    dest.write_bytes(body)
+    return True
 
 
 def _source_filter_for_kind(kind: str) -> tuple[str, list[str]]:
@@ -138,7 +136,10 @@ def _source_filter_for_kind(kind: str) -> tuple[str, list[str]]:
 
 
 def _resume_filter(retry_failed: bool) -> str:
-    status_filter = "" if retry_failed else "AND COALESCE(raw_data->>'ocr_status', '') != 'failed'"
+    status_filter = "" if retry_failed else """
+          AND (COALESCE(raw_data->>'ocr_status', '') != 'failed'
+               OR raw_data->>'ocr_error' = 'download_failed')
+    """
     return f"""
           AND raw_data->>'ocr_processed_at' IS NULL
           {status_filter}
@@ -274,11 +275,21 @@ def _process_one(row: tuple, reader) -> dict:
     with TemporaryDirectory() as tmpdir:
         pdf_path = Path(tmpdir) / "decl.pdf"
 
-        if not _download_pdf(source_url, pdf_path):
+        try:
+            downloaded = _download_pdf(source_url, pdf_path)
+        except RuntimeError as exc:
             return {
                 "id": decl_id,
                 "status": "download_failed",
                 "raw_data": _with_ocr_failure(existing, "download_failed"),
+                "error": str(exc),
+                "elapsed": time.monotonic() - started,
+            }
+        if not downloaded:
+            return {
+                "id": decl_id,
+                "status": "document_missing",
+                "raw_data": _with_ocr_failure(existing, "document_missing"),
                 "elapsed": time.monotonic() - started,
             }
 
@@ -317,6 +328,9 @@ def run(
     # Fetch declarations that need OCR processing
     kind_filter, params = _source_filter_for_kind(kind)
     resume_filter = _resume_filter(retry_failed) if resume else ""
+    retry_order = "raw_data->>'ocr_attempted_at' ASC NULLS FIRST," if resume else ""
+    if resume and retry_failed:
+        retry_order = "CASE WHEN raw_data->>'ocr_error' = 'download_failed' THEN 0 ELSE 1 END, " + retry_order
     limit_clause = "LIMIT %s" if limit else ""
     if limit:
         params.append(limit)
@@ -328,7 +342,7 @@ def run(
         WHERE source_url IS NOT NULL
           {kind_filter}
           {resume_filter}
-        ORDER BY declaration_date DESC NULLS LAST
+        ORDER BY {retry_order} declaration_date DESC NULLS LAST, id
         {limit_clause}
         """,
         params,
@@ -372,6 +386,7 @@ def run(
 
     processed = 0
     errors = 0
+    download_failures = 0
     touched = 0
     started_at = time.monotonic()
 
@@ -406,7 +421,9 @@ def run(
                     "UPDATE economic_declarations SET raw_data = %s WHERE id = %s",
                     (psycopg2.extras.Json(result["raw_data"]), result["id"]),
                 )
-                print(f"[{idx+1}/{total}] {status.upper()} ({elapsed:.1f}s)")
+                detail = result.get("error", "")
+                print(f"[{idx+1}/{total}] {status.upper()} ({elapsed:.1f}s) {detail}".rstrip())
+                download_failures += int(status == "download_failed")
                 errors += 1
 
             touched += 1
@@ -425,6 +442,8 @@ def run(
     conn.close()
     total_elapsed = time.monotonic() - started_at
     print(f"\nDone! {processed} processed, {errors} errors in {total_elapsed/60:.1f}m")
+    if download_failures == total:
+        raise RuntimeError(f"Congress PDF downloads failed for all {total} declarations")
 
 
 def main() -> None:

@@ -18,9 +18,7 @@ Usage:
 import argparse
 import io
 import json
-import os
 import re
-import subprocess
 import time
 import zipfile
 from datetime import date
@@ -28,6 +26,7 @@ from datetime import date
 import psycopg2.extras
 from common.db import get_pg_conn
 from common.etl_runs import finish_run, is_chunk_succeeded, start_run
+from congreso.transport import fetch
 
 BASE_URL = "https://www.congreso.es"
 PORTLET_URL = (
@@ -38,7 +37,6 @@ PORTLET_URL = (
 VOTACIONES_URL = f"{BASE_URL}/es/opendata/votaciones"
 OPENDATA_BASE = f"{BASE_URL}/webpublica/opendata/votaciones/Leg15"
 
-UA = "Mozilla/5.0 (compatible; AccionHumana/1.0)"
 REQUEST_DELAY = 1.5  # seconds between HTTP requests
 
 VOTE_MAP = {
@@ -48,35 +46,16 @@ VOTE_MAP = {
 }
 
 
-CURL_ATTEMPTS = 3
-
-
-def _curl(url: str, *, text: bool, timeout: int):
-    # A single stalled request (congreso.es stalls while rate-limiting) used to kill
-    # the whole attendance run mid-way. Back off and retry; never faster than the delay.
-    for attempt in range(CURL_ATTEMPTS):
-        if attempt:
-            time.sleep(20 * attempt)
-        try:
-            return subprocess.run(
-                ["curl", "-sL", "-H", f"User-Agent: {UA}", url],
-                capture_output=True, text=text, timeout=timeout,
-            ).stdout
-        except subprocess.TimeoutExpired:
-            if attempt == CURL_ATTEMPTS - 1:
-                raise
-
-
 def curl_text(url: str, delay: float = REQUEST_DELAY) -> str:
     if delay:
         time.sleep(delay)
-    return _curl(url, text=True, timeout=30)
+    return fetch(url).decode("utf-8")
 
 
 def curl_bytes(url: str, delay: float = REQUEST_DELAY) -> bytes:
     if delay:
         time.sleep(delay)
-    return _curl(url, text=False, timeout=60)
+    return fetch(url, timeout=60)
 
 
 def get_voting_dates() -> list[int]:
@@ -88,7 +67,7 @@ def get_voting_dates() -> list[int]:
 
 
 def get_session_zip_url(date_int: int) -> tuple[int | None, str | None]:
-    """Return (session_number, zip_url) for a given date, or (None, None)."""
+    """Find the ZIP for a voting date advertised by the Congress portlet."""
     d = str(date_int)
     formatted = f"{d[6:8]}/{d[4:6]}/{d[:4]}"  # DD/MM/YYYY
     url = (
@@ -99,6 +78,8 @@ def get_session_zip_url(date_int: int) -> tuple[int | None, str | None]:
     match = re.search(r"Sesion(\d+)/(\d{8})/(VOT_\d+\.zip)", html)
     if not match:
         return None, None
+    if match.group(2) != d:
+        raise RuntimeError(f"Congress returned a session ZIP for {match.group(2)} instead of {d}")
     session_num = int(match.group(1))
     zip_url = f"{OPENDATA_BASE}/Sesion{match.group(1)}/{match.group(2)}/{match.group(3)}"
     return session_num, zip_url
@@ -112,8 +93,6 @@ def parse_zip_votaciones(zip_bytes: bytes) -> list[dict]:
     by_num: dict[int, dict] = {}
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         for name in zf.namelist():
-            if not name.endswith(".json"):
-                continue
             m = re.search(r"votacion(\d+)\.json$", name, re.IGNORECASE)
             if not m:
                 continue
@@ -251,18 +230,7 @@ def run(dry_run: bool = False, from_date: int | None = None, resume: bool = Fals
             window_end=window_end,
         ):
             print(f"Skipping chunk {chunk_key}: already succeeded in etl_runs")
-            cur.close()
-            conn.close()
             return
-
-        cur.execute("SELECT id FROM legislatures WHERE number = 15")
-        leg_id = cur.fetchone()[0]
-
-        print("Fetching voting dates from Congress portlet...")
-        all_dates = get_voting_dates()
-        if from_date:
-            all_dates = [d for d in all_dates if d >= from_date]
-        print(f"{len(all_dates)} dates to process")
 
         if not dry_run:
             run_id = start_run(
@@ -274,6 +242,14 @@ def run(dry_run: bool = False, from_date: int | None = None, resume: bool = Fals
             )
             conn.commit()
 
+        print("Fetching voting dates from Congress portlet...")
+        all_dates = get_voting_dates()
+        if from_date:
+            all_dates = [d for d in all_dates if d >= from_date]
+        print(f"{len(all_dates)} dates to process")
+
+        cur.execute("SELECT id FROM legislatures WHERE number = 15")
+        leg_id = cur.fetchone()[0]
         existing = get_existing_sessions(cur, leg_id)
         pol_idx = build_politician_index(cur)
         print(f"DB: {len(existing)} sessions already ingested | {len(pol_idx) // 3} politicians\n")
@@ -289,7 +265,7 @@ def run(dry_run: bool = False, from_date: int | None = None, resume: bool = Fals
             session_num, zip_url = get_session_zip_url(date_int)
 
             if session_num is None:
-                print("no session data")
+                print("no session ZIP published")
                 continue
 
             if (session_num, date_str) in existing:
@@ -303,14 +279,14 @@ def run(dry_run: bool = False, from_date: int | None = None, resume: bool = Fals
             print(f"session {session_num} → downloading ZIP...", end=" ", flush=True)
             zip_bytes = curl_bytes(zip_url)
 
-            if not zip_bytes:
-                print("ZIP download failed")
-                continue
-
             try:
                 votaciones = parse_zip_votaciones(zip_bytes)
-            except Exception as e:
-                print(f"ZIP parse error: {e}")
+            except (ValueError, zipfile.BadZipFile) as exc:
+                raise RuntimeError(f"Invalid Congress votes archive {zip_url}: {exc}") from exc
+
+            if not votaciones:
+                # Some sessions with votes by roll call have a ZIP without vote JSON.
+                print("no vote JSON published in the session ZIP")
                 continue
 
             vote_count = ingest_session(cur, leg_id, session_num, date_str, votaciones, pol_idx)
@@ -333,6 +309,7 @@ def run(dry_run: bool = False, from_date: int | None = None, resume: bool = Fals
             cur.close()
     except Exception as exc:
         if run_id:
+            conn.rollback()
             cur = conn.cursor()
             finish_run(cur, run_id=run_id, status="failed", error_summary=str(exc)[:500])
             conn.commit()
