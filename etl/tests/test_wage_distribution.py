@@ -47,3 +47,19 @@ def test_migration_idempotence_rollback_and_public_permissions():
             with conn.cursor() as c:c.execute('DELETE FROM wage_distribution_snapshot')
         conn.rollback()
     finally:conn.close()
+
+
+def test_a_table_published_ahead_of_the_others_is_used_up_to_the_common_year():
+    p=fixture()
+    for series in p['66252']:
+        extra=copy.deepcopy(series['Data'][-1]) if series['Data'][-1]['Anyo']==2024 else copy.deepcopy(max(series['Data'],key=lambda x:x['Anyo']))
+        extra['Anyo']=2025;series['Data'].append(extra)
+    s=decode(p)
+    assert [y['year'] for y in s['years']]==[2021,2022,2023,2024]
+
+
+def test_one_decimal_rounding_between_tables_is_not_a_revision():
+    p=fixture()
+    target=next(x for x in p['66237'] if x['COD']=='EPA706447')
+    target['Data'][0]['Valor']=round(target['Data'][0]['Valor']+0.1,1)
+    assert len(decode(p)['years'])==4

@@ -37,24 +37,42 @@ def decode(payloads):
         if not isinstance(data, list) or len(data) > 100: raise ValueError('Invalid wage table')
         indexed[t] = {s['COD']: s for s in data}
         if len(indexed[t]) != len(data): raise ValueError('Duplicate wage series')
-    def get(t, code, unit, scale, name):
-        return points(indexed[t][code], unit, scale, name)
-    means = get(66237, 'EPA706443', 7, 1, 'Total. Total. Dato base. Total Nacional. Salario medio.')
-    counts = get(66199, 'EPA690372', 3, 4, 'Total. Total. Total Nacional. Dato base. Asalariados.')
-    all_points = [means, counts]
-    deciles = []
+    # Series are grouped by the measure they publish; INE updates each measure
+    # on its own calendar (the 2025 counts appeared before the 2025 shares).
+    groups = {}
+    def get(t, code, unit, scale, name, group):
+        series = points(indexed[t][code], unit, scale, name)
+        groups.setdefault(group, []).append(series)
+        return series
+    means = get(66237, 'EPA706443', 7, 1, 'Total. Total. Dato base. Total Nacional. Salario medio.', 'means')
+    counts = get(66199, 'EPA690372', 3, 4, 'Total. Total. Total Nacional. Dato base. Asalariados.', 'counts')
+    deciles, checks = [], []
     for d in range(1, 11):
-        lower = get(66252, f'EPA{710403 + 2*(d-1)}', 7, 1, f'{d}. Límite inferior. Salario bruto mensual del empleo principal.')
-        mean = get(66252, f'EPA{710404 + 2*(d-1)}', 7, 1, f'{d}. Media. Salario bruto mensual del empleo principal.')
-        count = get(66199, f'EPA{690374 + 2*(d-1)}', 3, 4, f'Total. {d}. Total Nacional. Dato base. Asalariados.')
-        share = get(66199, f'EPA{690375 + 2*(d-1)}', 101, 1, f'Total. {d}. Total Nacional. Porcentaje respecto al total de cada jornada. Asalariados.')
-        check_mean = get(66237, f'EPA{706443 + d}', 7, 1, f'Total. {d}. Dato base. Total Nacional. Salario medio.')
-        if mean != check_mean: raise ValueError('Wage table editions disagree')
-        all_points.extend([lower, mean, count, share]); deciles.append((lower, mean, count, share))
-    if any(set(s) != set(means) for s in all_points) or len(means) > 30:
+        lower = get(66252, f'EPA{710403 + 2*(d-1)}', 7, 1, f'{d}. Límite inferior. Salario bruto mensual del empleo principal.', 'bands')
+        mean = get(66252, f'EPA{710404 + 2*(d-1)}', 7, 1, f'{d}. Media. Salario bruto mensual del empleo principal.', 'bands')
+        count = get(66199, f'EPA{690374 + 2*(d-1)}', 3, 4, f'Total. {d}. Total Nacional. Dato base. Asalariados.', 'counts')
+        share = get(66199, f'EPA{690375 + 2*(d-1)}', 101, 1, f'Total. {d}. Total Nacional. Porcentaje respecto al total de cada jornada. Asalariados.', 'shares')
+        checks.append((mean, get(66237, f'EPA{706443 + d}', 7, 1, f'Total. {d}. Dato base. Total Nacional. Salario medio.', 'means')))
+        deciles.append((lower, mean, count, share))
+    # Every series of one measure covers the same years. One measure may
+    # already carry a newer year than the others; only years present in every
+    # measure are used. A gap anywhere else is an incomplete source.
+    group_years = {}
+    for group, series_list in groups.items():
+        years = {frozenset(series) for series in series_list}
+        if len(years) != 1: raise ValueError('Incomplete wage years')
+        group_years[group] = set(next(iter(years)))
+    common = set.intersection(*group_years.values())
+    if not common or len(common) > 30: raise ValueError('Incomplete wage years')
+    if any(year < max(common) for years in group_years.values() for year in years - common):
         raise ValueError('Incomplete wage years')
+    # The tables round independently to one decimal; anything beyond that is
+    # a revision published in one table and not the other.
+    for mean, check_mean in checks:
+        if any(mean[y] is None or check_mean[y] is None or abs(mean[y] - check_mean[y]) > 0.1 + 1e-9 for y in common):
+            raise ValueError('Wage table editions disagree')
     rows = []
-    for year in sorted(means):
+    for year in sorted(common):
         bands = [dict(decile=d+1, lower=s[0][year], mean=s[1][year], count_thousands=s[2][year], share=s[3][year]) for d,s in enumerate(deciles)]
         limits = [b['lower'] for b in bands]
         if limits[0] is not None or any(x is None or x <= 0 for x in limits[1:]) or any(a >= b for a,b in zip(limits[1:], limits[2:])):

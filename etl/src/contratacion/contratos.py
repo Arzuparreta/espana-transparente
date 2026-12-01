@@ -86,6 +86,22 @@ def _date(el, path: str) -> date | None:
         return None
 
 
+# PCSP publishes some award dates with a two-digit year ("0020-08-24"). The
+# intended century is not stated by the source, so such dates are discarded
+# rather than guessed; the record falls back to its publication date.
+EARLIEST_PLAUSIBLE_AWARD = date(1990, 1, 1)
+AWARD_DATE_FUTURE_TOLERANCE_DAYS = 31
+
+
+def plausible_award_date(value: date | None, today: date | None = None) -> date | None:
+    if value is None:
+        return None
+    today = today or date.today()
+    if value < EARLIEST_PLAUSIBLE_AWARD or (value - today).days > AWARD_DATE_FUTURE_TOLERANCE_DAYS:
+        return None
+    return value
+
+
 def parse_entry(entry: ET.Element) -> dict | None:
     title = _text(entry, "atom:title")
     if not title:
@@ -203,7 +219,7 @@ def parse_entry(entry: ET.Element) -> dict | None:
         # Award date (section 4.35)
         award_date_val = _date(tender_result, "cbc:AwardDate") or _text(tender_result, "cbc:AwardDate")
         if award_date_val and isinstance(award_date_val, date):
-            award_date = award_date_val
+            award_date = plausible_award_date(award_date_val)
 
         # Received tender quantity (section 4.35.6)
         qty = _text(tender_result, "cbc:ReceivedTenderQuantity")

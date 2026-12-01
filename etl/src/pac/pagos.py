@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-import httpx
+from common import http
 
 PAGE='https://www.fega.gob.es/datos-abiertos/informes/informe-cierre-ejercicio-2025-datos-consolidados'
 PDF='https://www.fega.gob.es/sites/default/files/files/document/PAGOS_FEAGA_FEADER-OCTUBRE-2025_DATOS-CONSOLIDADOS-CIERRE.pdf'
@@ -74,17 +74,10 @@ def build_snapshot(text, sha256, retrieved_at=None):
 
 
 def fetch_snapshot():
-    with httpx.Client(timeout=60,follow_redirects=True) as client:
-        page=client.get(PAGE);page.raise_for_status()
-        if PDF.replace('https://www.fega.gob.es','') not in page.text:raise ValueError('Consolidated source document changed')
-        chunks=[];size=0
-        with client.stream('GET',PDF) as response:
-            response.raise_for_status()
-            for chunk in response.iter_bytes():
-                size+=len(chunk)
-                if size>10_000_000:raise ValueError('Oversized source PDF')
-                chunks.append(chunk)
-    data=b''.join(chunks)
+    page=http.get(PAGE,timeout=60)
+    if PDF.replace('https://www.fega.gob.es','') not in page.text:raise ValueError('Consolidated source document changed')
+    try:data=http.get(PDF,timeout=120,max_bytes=10_000_000).content
+    except http.ResponseTooLarge as exc:raise ValueError('Oversized source PDF') from exc
     if not data.startswith(b'%PDF-'):raise ValueError('Invalid source document')
     with tempfile.TemporaryDirectory(prefix='et-pac-') as tmp:
         path=Path(tmp)/'source.pdf';path.write_bytes(data)

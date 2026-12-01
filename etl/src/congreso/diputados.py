@@ -1,6 +1,7 @@
 """ETL script: scrape active deputies from Spanish Congress Open Data."""
 
 import argparse
+from datetime import date
 import csv
 import io
 import hashlib
@@ -8,6 +9,7 @@ import psycopg2.extras
 from common.db import get_pg_conn
 from congreso.directory import discover_active_csv_url, active_directory_index, normalize_name
 from congreso.transport import fetch
+from common.legislature import assert_current_legislature_dates
 
 LEGISLATURE_MAP = {
     "I": 1, "II": 2, "III": 3, "IV": 4, "V": 5,
@@ -146,6 +148,11 @@ def run(dry_run: bool = False):
     diputados = [row for row in reader if (row.get("NOMBRE") or "").strip()]
     if not diputados:
         raise RuntimeError(f"El CSV de diputados activos no contiene diputados: {csv_url}")
+    assert_current_legislature_dates(
+        [date.fromisoformat(v) for d in diputados
+         for v in (parse_date((d.get("FECHACONDICIONPLENA") or "").strip()),) if v],
+        source=f"Congress active-deputies CSV {csv_url}",
+    )
     directory = active_directory_index()
 
     print(f"Found {len(diputados)} deputies")

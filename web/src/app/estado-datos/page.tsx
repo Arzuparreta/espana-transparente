@@ -223,7 +223,11 @@ export default async function EstadoDatosPage() {
                               ? "Error"
                               : displayStatus === "delayed"
                                 ? "Retrasado"
-                                : status ?? "—"}
+                                : status === "succeeded"
+                                  ? "Completado · sin calendario"
+                                  : status === "running"
+                                    ? "En curso"
+                                    : "—"}
                         </td>
                         <td className="py-3 pr-4">{dateStr}</td>
                         <td className="py-3 pr-4 font-mono">{(p.last_rows_inserted as number)?.toLocaleString("es-ES") ?? "—"}</td>
