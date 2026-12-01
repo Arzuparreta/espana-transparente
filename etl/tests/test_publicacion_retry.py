@@ -17,3 +17,19 @@ def test_fiche_does_not_retry_other_evidence_errors(monkeypatch):
     monkeypatch.setattr(publicacion,'fiche',lambda html,number:(_ for _ in ()).throw(ValueError('Untrusted publication PDF')))
     with pytest.raises(ValueError,match='Untrusted'):publicacion.fetch_fiche('u','n',sleep=lambda s:None)
     assert len(calls)==1
+
+
+def test_boe_html_error_page_is_retried_before_the_xml_check(monkeypatch):
+    from congreso import publicacion
+    pages = iter([b'<!DOCTYPE html><html>Error</html>', b'<?xml version="1.0"?><documento/>'])
+    monkeypatch.setattr(publicacion, 'fetch_bytes', lambda url, limit=0: next(pages))
+    assert publicacion.fetch_boe_xml('BOE-A-2026-1', sleep=lambda s: None).startswith(b'<?xml')
+
+
+def test_persistent_boe_html_reaches_the_strict_check(monkeypatch):
+    import pytest
+    from congreso import publicacion
+    monkeypatch.setattr(publicacion, 'fetch_bytes', lambda url, limit=0: b'<!DOCTYPE html>')
+    payload = publicacion.fetch_boe_xml('BOE-A-2026-1', sleep=lambda s: None)
+    with pytest.raises(ValueError, match='Unsafe BOE XML'):
+        publicacion.boe(payload, 'BOE-A-2026-1', {})

@@ -7,9 +7,6 @@ per-host spacing across threads.
 
 from common import browser_http
 
-# Kept for callers that label their own requests; the browser session sends a
-# Chrome User-Agent coherent with its TLS fingerprint.
-USER_AGENT = "Mozilla/5.0"
 RETRY_DELAYS = (5, 10)
 
 

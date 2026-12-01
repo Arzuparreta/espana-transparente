@@ -6,7 +6,8 @@ from datetime import datetime,timezone
 from urllib.parse import urlencode,urljoin,urlparse
 from bs4 import BeautifulSoup
 from congreso.iniciativas import REQUEST_DELAY,discover_current_sources,curl_text
-from congreso.transport import USER_AGENT, fetch
+from common import http
+from congreso.transport import fetch
 VERSION='congress-xv-publications-v1'
 
 def sha(payload):return hashlib.sha256(payload).hexdigest()
@@ -78,9 +79,19 @@ def fetch_bytes(url,limit=50_000_000):
         payload = fetch(url, timeout=45, max_bytes=limit)
         time.sleep(REQUEST_DELAY)
         return payload
-    r=subprocess.run(['curl','-fsSL','--connect-timeout','10','--max-time','45','--max-filesize',str(limit),'-H',f'User-Agent: {USER_AGENT}',url],capture_output=True,check=True,timeout=50)
-    if len(r.stdout)>limit:raise ValueError('Publication response exceeds bounds')
-    time.sleep(REQUEST_DELAY);return r.stdout
+    try:payload=http.get(url,timeout=45,max_bytes=limit).content
+    except http.ResponseTooLarge as exc:raise ValueError('Publication response exceeds bounds') from exc
+    time.sleep(REQUEST_DELAY);return payload
+
+def fetch_boe_xml(bid,attempts=3,sleep=time.sleep):
+    # boe.es occasionally answers xml.php with its HTML error page (status
+    # 200, <!DOCTYPE html>). Retry that before the strict XML check runs.
+    url=f'https://www.boe.es/diario_boe/xml.php?id={bid}'
+    for attempt in range(attempts):
+        if attempt:sleep(20*attempt)
+        payload=fetch_bytes(url,5_000_000)
+        if payload.lstrip()[:5]==b'<?xml' and b'<!DOCTYPE' not in payload.upper():return payload
+    return payload
 
 def pdf_text(payload):
     if not payload.startswith(b'%PDF-') or len(payload)>50_000_000:raise ValueError('Invalid publication PDF')
@@ -109,7 +120,7 @@ def fetch_snapshot():
             time.sleep(REQUEST_DELAY)  # congreso.es rate limit: never burst fiche/PDF requests
             pdf=fetch_bytes(d['pdf_url']);bytes_read+=len(pdf)
             if bytes_read>200_000_000:raise ValueError('Publication PDF batch exceeds maintenance budget')
-            bid=cve(pdf_text(pdf));xml=fetch_bytes(f'https://www.boe.es/diario_boe/xml.php?id={bid}',5_000_000)
+            bid=cve(pdf_text(pdf));xml=fetch_boe_xml(bid)
             docs.append(boe(xml,bid,d)|dict(pdf_sha256=sha(pdf)))
         records.append(dict(number=number,title=title,source_url=url,fiche_sha256=sha(html.encode()),documents=docs))
     return dict(version=VERSION,legislature=15,dataset_url=source,dataset_sha256=sha(payload.encode()),universe=universe,selected=len(records),
