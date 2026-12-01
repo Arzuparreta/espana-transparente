@@ -174,8 +174,12 @@ def parse_annex_table(html: str) -> list[WikiCase]:
         wiki_page_url = None
         if case_link and case_link.get("href"):
             wiki_page_url = urljoin("https://es.wikipedia.org", case_link["href"])
-            # Skip if it just points back to the annex
-            if "Casos_judiciales_relacionados" in (wiki_page_url or ""):
+            # Skip links back to the annex and red links: Wikipedia marks a
+            # case without an article with redlink=1 (class "new"), and
+            # fetching it only returns 404.
+            if ("Casos_judiciales_relacionados" in wiki_page_url
+                    or "redlink=1" in wiki_page_url
+                    or "new" in (case_link.get("class") or [])):
                 wiki_page_url = None
 
         case_name = clean_text(case_name_raw) or case_name_raw.strip()

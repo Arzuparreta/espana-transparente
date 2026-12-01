@@ -1,4 +1,10 @@
-"""IGAE state expenditure budget: current-budget execution, bounded 2025 monthly series."""
+"""IGAE state expenditure budget: current-budget execution, monthly cumulative cuts.
+
+2025 is a fixed, verified manifest. Later exercises are discovered from the
+IGAE pages (the current exercise lives on imejecucionpresupuesto.aspx, closed
+ones on imejecucionpresupuesto<YEAR>.aspx); each discovered year must run
+from January without gaps.
+"""
 import argparse
 import calendar
 import hashlib
@@ -32,6 +38,13 @@ SOURCES = {
     "2025-11": "https://www.igae.pap.hacienda.gob.es/sitios/igae/es-ES/Contabilidad/ContabilidadPublica/CPE/EjecucionPresupuestaria/Documents/MENSUAL%20NOVIEMBRE%202025.xlsx",
     "2025-12": "https://www.igae.pap.hacienda.gob.es/sitios/igae/es-ES/Contabilidad/ContabilidadPublica/CPE/EjecucionPresupuestaria/Documents/MENSUAL%20DICIEMBRE%202025.xlsx"
 }
+IGAE_BASE = "https://www.igae.pap.hacienda.gob.es"
+PAGES_DIR = IGAE_BASE + "/sitios/igae/es-ES/Contabilidad/ContabilidadPublica/CPE/EjecucionPresupuestaria/Paginas/"
+FIRST_DISCOVERED_YEAR = 2026
+WORKBOOK_LINK = re.compile(
+    r'href="(/sitios/igae/es-ES/Contabilidad/ContabilidadPublica/CPE/EjecucionPresupuestaria/Documents/'
+    r'MENSUAL%20([A-Z]+)%20(20\d{2})(?:%20%28EXCEL%29)?\.xlsx)"'
+)
 FIELDS = ["credit", "committed", "obligations", "payments"]
 CODES = [str(i) for i in range(1, 10)] + ["NF", "FIN", "TOTAL"]
 MAPPING = "igae-current-chapters-v1"
@@ -69,7 +82,56 @@ def validate(rows):
                 raise ValueError(f"IGAE reconciliation failed {group}/{FIELDS[i]}")
 
 
-def parse_workbook(payload, period=PERIOD, source_url=SOURCE_URL, checked_at=None):
+def page_url_for(year, current_year):
+    return PAGES_DIR + ("imejecucionpresupuesto.aspx" if year == current_year else f"imejecucionpresupuesto{year}.aspx")
+
+
+def parse_page_links(html, year):
+    """Main monthly workbooks of `year` on an IGAE page (annexes excluded)."""
+    found = {}
+    for path, month_name, link_year in WORKBOOK_LINK.findall(html):
+        if int(link_year) != year or month_name not in MONTHS:
+            continue
+        period = f"{year}-{MONTHS.index(month_name) + 1:02d}"
+        url = IGAE_BASE + path
+        if found.get(period, url) != url:
+            raise ValueError(f"Two IGAE workbooks published for {period}")
+        found[period] = url
+    months = sorted(int(p[5:]) for p in found)
+    if months and months != list(range(1, months[-1] + 1)):
+        raise ValueError(f"IGAE {year} monthly reports have gaps: {months}")
+    return found
+
+
+def discover_sources(client, today=None, sleep=time.sleep):
+    """Fixed 2025 manifest plus every later exercise published by IGAE."""
+    current_year = (today or datetime.now(timezone.utc).date()).year
+    sources = {period: (url, PAGE_URL) for period, url in SOURCES.items()}
+    for year in range(FIRST_DISCOVERED_YEAR, current_year + 1):
+        # At the turn of the year the closed exercise may still be on the
+        # current page before its own page exists; look at both.
+        candidates = [page_url_for(year, current_year)]
+        if year == current_year - 1:
+            candidates.append(page_url_for(current_year, current_year))
+        found = {}
+        for page in candidates:
+            sleep(FETCH_DELAY_SECONDS)
+            response = client.get(page)
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+            for period, url in parse_page_links(response.text, year).items():
+                found.setdefault(period, (url, page))
+        months = sorted(int(p[5:]) for p in found)
+        if months != list(range(1, len(months) + 1)):
+            raise ValueError(f"IGAE {year} monthly reports have gaps: {months}")
+        if year < current_year and not found:
+            raise ValueError(f"No IGAE monthly reports found for the closed exercise {year}")
+        sources.update(found)
+    return dict(sorted(sources.items()))
+
+
+def parse_workbook(payload, period=PERIOD, source_url=SOURCE_URL, checked_at=None, page_url=PAGE_URL):
     if not re.fullmatch(r"20[0-9]{2}-(0[1-9]|1[0-2])", period) or len(payload) > 20_000_000:
         raise ValueError("Invalid IGAE period or workbook size")
     year, month = map(int, period.split("-"))
@@ -103,7 +165,7 @@ def parse_workbook(payload, period=PERIOD, source_url=SOURCE_URL, checked_at=Non
             if rows[c][3] != payments[c][0]: raise ValueError("Current-budget payment mismatch")
             if payments[c][2] is not None and abs(sum((v for v in payments[c][:2] if v is not None), Decimal(0))-payments[c][2]) > Decimal("1"):
                 raise ValueError("Closed/current payment reconciliation failed")
-        metadata = dict(source="IGAE", source_url=source_url, page_url=PAGE_URL, sheet="GTOS 004", unit="MILES_EUR",
+        metadata = dict(source="IGAE", source_url=source_url, page_url=page_url, sheet="GTOS 004", unit="MILES_EUR",
             payment_basis="current_budget", mapping_version=MAPPING, retrieved_at=checked_at or datetime.now(timezone.utc).isoformat(),
             workbook_sha256=hashlib.sha256(payload).hexdigest(), period=period)
         return [(SCOPE, period, c, *rows[c], "MILES_EUR", json.dumps(metadata)) for c in CODES]
@@ -111,9 +173,9 @@ def parse_workbook(payload, period=PERIOD, source_url=SOURCE_URL, checked_at=Non
         workbook.close()
 
 
-def replace_snapshot(cur, records):
+def replace_snapshot(cur, records, periods=None):
     period = records[0][1] if records else None
-    if period not in SOURCES or len(records) != 12 or {r[2] for r in records} != set(CODES) or any(r[0] != SCOPE or r[1] != period for r in records):
+    if period not in (periods or SOURCES) or len(records) != 12 or {r[2] for r in records} != set(CODES) or any(r[0] != SCOPE or r[1] != period for r in records):
         raise ValueError("Refusing incomplete or out-of-scope execution replacement")
     cur.execute("DELETE FROM budget_execution WHERE scope=%s AND period=%s", (SCOPE, period))
     cur.executemany("""INSERT INTO budget_execution
@@ -142,24 +204,27 @@ def fetch_workbook(client, url, sleep=time.sleep):
     raise RuntimeError(f"IGAE did not serve a workbook for {url} after {FETCH_ATTEMPTS} attempts")
 
 
-def fetch_records(sleep=time.sleep):
+def fetch_records(sleep=time.sleep, sources=None):
     # Validate the entire manifest before any database mutation. Each report is
     # an independent cumulative snapshot, never a flow to add to other months.
     records = []
     with httpx.Client(timeout=45, follow_redirects=True, headers=FETCH_HEADERS) as client:
-        for index, (period, url) in enumerate(SOURCES.items()):
+        if sources is None:
+            sources = discover_sources(client, sleep=sleep)
+        for index, (period, (url, page)) in enumerate(sources.items()):
             if index: sleep(FETCH_DELAY_SECONDS)
-            records.extend(parse_workbook(fetch_workbook(client, url, sleep), period, url))
+            records.extend(parse_workbook(fetch_workbook(client, url, sleep), period, url, page_url=page))
     return records
 
 
-def replace_series(cur, records):
-    grouped = {period: [r for r in records if r[1] == period] for period in SOURCES}
-    if len(records) != len(SOURCES) * 12 or any(len(rows) != 12 or {r[2] for r in rows} != set(CODES)
+def replace_series(cur, records, periods=None):
+    periods = list(periods or SOURCES)
+    grouped = {period: [r for r in records if r[1] == period] for period in periods}
+    if len(records) != len(periods) * 12 or any(len(rows) != 12 or {r[2] for r in rows} != set(CODES)
         or any(r[0] != SCOPE for r in rows) for rows in grouped.values()):
         raise ValueError("Refusing incomplete execution series")
     for rows in grouped.values():
-        replace_snapshot(cur, rows)
+        replace_snapshot(cur, rows, periods)
 
 
 def run(dry_run=False):
@@ -174,7 +239,7 @@ def run(dry_run=False):
         conn.commit()
         records = fetch_records()
         with conn.cursor() as cur:
-            replace_series(cur, records)
+            replace_series(cur, records, sorted({r[1] for r in records}))
             finish_run(cur, run_id=run_id, status="succeeded", rows_read=len(records), rows_inserted=len(records))
         conn.commit()
     except Exception as exc:

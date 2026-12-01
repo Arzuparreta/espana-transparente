@@ -1,5 +1,5 @@
 export const EXECUTION_SOURCE =
-  "https://www.igae.pap.hacienda.gob.es/sitios/igae/es-ES/Contabilidad/ContabilidadPublica/CPE/EjecucionPresupuestaria/Paginas/imejecucionpresupuesto2025.aspx"
+  "https://www.igae.pap.hacienda.gob.es/sitios/igae/es-ES/Contabilidad/ContabilidadPublica/CPE/EjecucionPresupuestaria/Paginas/imejecucionpresupuesto.aspx"
 export const CHAPTERS = {
   "1": "Gastos de personal",
   "2": "Bienes y servicios",

@@ -37,8 +37,8 @@ export const COVERED_QUESTIONS: CoveredQuestion[] = [
     question: "¿Qué parte del presupuesto del Estado se comprometió y pagó?",
     href: "/ejecucion-presupuestaria",
     source: "IGAE, ejecución mensual del presupuesto del Estado",
-    covers: "Estado, doce cortes acumulados de 2025 por capítulo",
-    excludes: "No incluye Seguridad Social, comunidades ni ayuntamientos; no cubre 2026",
+    covers: "Estado, cortes mensuales acumulados por capítulo desde enero de 2025",
+    excludes: "No incluye Seguridad Social, comunidades ni ayuntamientos; un corte acumulado no se suma a otro",
     monitor: "state-execution",
   },
   {

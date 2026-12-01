@@ -19,3 +19,7 @@ Evidencia del 12 de octubre:
 - Navegador con seed oficial: 390 × 844, documento 375 px, tablas 343 px, sin desbordamiento; lectura de evolución enero–marzo y envío con Enter a `?period=2025-03`. Ruta temporal de verificación eliminada antes de commit. No sustituye aceptación con participantes ni prueba publicación de esta ampliación.
 
 Siguiente bloque: primer ámbito territorial comparable y, después, actuaciones/mandatos documentados. Esta entrega sigue dentro de fase 3; no la declara terminada.
+
+## Ampliación a ejercicios posteriores (1 de diciembre de 2026)
+
+2025 sigue siendo un manifiesto fijo y verificado. Desde 2026 los informes mensuales se descubren en las páginas del IGAE (`imejecucionpresupuesto.aspx` para el ejercicio en curso, `imejecucionpresupuesto<AÑO>.aspx` para los cerrados), solo el libro principal de cada mes (sin anexos). Cada ejercicio descubierto debe empezar en enero y no tener huecos; si falta un mes, la ingesta falla sin escribir. Cada corte sigue siendo un acumulado independiente: la serie de la página se limita al ejercicio del corte elegido y nunca suma cortes entre sí. Primera ampliación: enero–septiembre de 2026.

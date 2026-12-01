@@ -135,8 +135,9 @@ def test_fetch_failure_does_not_return_partial_series(monkeypatch):
     response=Mock(content=workbook());response.raise_for_status.return_value=None
     client.get.side_effect=[response,RuntimeError('source unavailable')]
     monkeypatch.setattr(ejecucion.httpx,'Client',lambda **kwargs:client)
-    monkeypatch.setattr(ejecucion,'parse_workbook',lambda *args:parse_workbook(workbook()))
-    with pytest.raises(RuntimeError,match='unavailable'):ejecucion.fetch_records()
+    monkeypatch.setattr(ejecucion,'parse_workbook',lambda *args,**kwargs:parse_workbook(workbook()))
+    monkeypatch.setattr(ejecucion,'discover_sources',lambda client,**kwargs:{p:(u,ejecucion.PAGE_URL) for p,u in ejecucion.SOURCES.items()})
+    with pytest.raises(RuntimeError,match='unavailable'):ejecucion.fetch_records(sleep=lambda s:None)
 
 
 def test_fetch_retries_html_answer_before_parsing():
@@ -155,3 +156,48 @@ def test_fetch_refuses_persistent_non_workbook():
     client=Mock();client.get.return_value=html
     with pytest.raises(RuntimeError,match='did not serve a workbook'):ejecucion.fetch_workbook(client,'u',sleep=lambda s:None)
     assert client.get.call_count==ejecucion.FETCH_ATTEMPTS
+
+
+DOCS='/sitios/igae/es-ES/Contabilidad/ContabilidadPublica/CPE/EjecucionPresupuestaria/Documents/'
+
+
+def _page(*names):
+    return ''.join(f'<a href="{DOCS}{n}">x</a>' for n in names)
+
+
+def test_page_links_keep_main_workbooks_and_drop_annexes():
+    from presupuestos.ejecucion import parse_page_links
+    html=_page('MENSUAL%20ENERO%202026.xlsx','MENSUAL%20ENERO%202026%20ANEXO%20I.xlsx','MENSUAL%20FEBRERO%202026%20%28EXCEL%29.xlsx','MENSUAL%20DICIEMBRE%202025.xlsx')
+    found=parse_page_links(html,2026)
+    assert list(found)==['2026-01','2026-02']
+    assert found['2026-02'].endswith('MENSUAL%20FEBRERO%202026%20%28EXCEL%29.xlsx')
+
+
+def test_page_links_with_a_missing_month_are_refused():
+    from presupuestos.ejecucion import parse_page_links
+    with pytest.raises(ValueError,match='gaps'):
+        parse_page_links(_page('MENSUAL%20ENERO%202026.xlsx','MENSUAL%20MARZO%202026.xlsx'),2026)
+
+
+def test_discovery_adds_the_current_exercise_to_the_fixed_2025_manifest():
+    from datetime import date
+    from unittest.mock import Mock
+    from presupuestos import ejecucion
+    page=Mock(status_code=200,text=_page(*[f'MENSUAL%20{m}%202026.xlsx' for m in ejecucion.MONTHS[:9]]))
+    client=Mock();client.get.return_value=page
+    sources=ejecucion.discover_sources(client,today=date(2026,12,1),sleep=lambda s:None)
+    assert list(sources)[:12]==[f'2025-{m:02d}' for m in range(1,13)]
+    assert list(sources)[12:]==[f'2026-{m:02d}' for m in range(1,10)]
+    assert sources['2026-09'][1].endswith('imejecucionpresupuesto.aspx')
+    client.get.assert_called_once()
+
+
+def test_discovery_at_the_turn_of_the_year_reads_the_closed_exercise_page():
+    from datetime import date
+    from unittest.mock import Mock
+    from presupuestos import ejecucion
+    closed=Mock(status_code=200,text=_page(*[f'MENSUAL%20{m}%202026.xlsx' for m in ejecucion.MONTHS[:11]]))
+    current=Mock(status_code=200,text='')
+    client=Mock();client.get.side_effect=lambda url:closed if url.endswith('2026.aspx') else current
+    sources=ejecucion.discover_sources(client,today=date(2027,1,10),sleep=lambda s:None)
+    assert max(sources)=='2026-11'
