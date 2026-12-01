@@ -20,14 +20,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import re
-import subprocess
 import time
 from dataclasses import dataclass, field
 
 import psycopg2.extras
 from common.db import get_pg_conn
-from common.http_headers import curl_header_args, looks_like_block_page
 from common.etl_runs import finish_run, start_run
+from senado.transport import fetch_text
 
 BASE = "https://www.senado.es"
 BAJAS_ALFABETICA_URL = (
@@ -126,33 +125,6 @@ class FormerSenator:
     grupo: str = ""
     photo_url: str = ""
     party_acronym: str = ""
-
-
-def curl_text(url: str, delay: float = REQUEST_DELAY) -> str:
-    if delay:
-        time.sleep(delay)
-    result = subprocess.run(
-        ["curl", "-sL", "--compressed", *curl_header_args(), url],
-        capture_output=True,
-        timeout=60,
-    )
-    raw = result.stdout
-    text = None
-    for enc in ("utf-8", "iso-8859-1", "windows-1252", "latin1"):
-        try:
-            text = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    if text is None:
-        text = raw.decode("utf-8", errors="replace")
-    if looks_like_block_page(text):
-        raise RuntimeError(
-            f"senado.es refused {url} with its Access Denied page — this IP is "
-            "rate-limited or blocked, not a markup change. Wait it out; the "
-            "scrapers already send the browser headers the front-end requires."
-        )
-    return text
 
 
 def senate_id_from_name(full_name: str) -> str:
@@ -308,7 +280,7 @@ def _get_meta(html: str, name: str) -> str:
 def scrape_ficha(senate_id: str) -> dict:
     """Fetch ficha page for a senator and extract metadata."""
     url = f"{BASE}/web/composicionorganizacion/senadores/composicionsenado/fichasenador/index.html?id1={senate_id}&legis={LEGISLATURE_NUMBER}"
-    html = curl_text(url)
+    html = fetch_text(url)
 
     photo_m = re.search(
         r'<img[^>]*src="(https://www\.senado\.es/legis\d+/senadores/fotos/[^"]+)"',
@@ -341,7 +313,7 @@ def acronym_from_party(partido: str) -> str:
 
 def run(dry_run: bool = False) -> None:
     print("Fetching alphabetical bajas page...")
-    html = curl_text(BAJAS_ALFABETICA_URL, delay=0)
+    html = fetch_text(BAJAS_ALFABETICA_URL)
     records = parse_bajas_page(html)
     print(f"Found {len(records)} former senators (bajas)")
 

@@ -120,7 +120,7 @@ npx supabase db push
 | [Civio](https://github.com/civio)                                   | Parsers de presupuestos (EUPL)           |
 | [Wikidata](https://www.wikidata.org)                                | Fallback de fotos para diputados         |
 
-> El portal del Congreso aplica rate-limit agresivo (403 tras pocos requests). Los scrapers usan `curl` vía `subprocess` con `REQUEST_DELAY = 1.5s`. **No bajar el delay ni paralelizar peticiones al Congreso.**
+> El portal del Congreso aplica rate-limit agresivo (403 tras pocos requests). Todas las peticiones a congreso.es y senado.es pasan por `etl/src/common/browser_http.py` (huella TLS de navegador, 1,5 s entre peticiones por host). **No bajar el delay ni paralelizar peticiones al Congreso.**
 
 ## Reglas duras (auditadas en CI)
 

@@ -162,7 +162,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements-core.txt
       - name: Create disposable contract identity database
         run: |
           python - <<'PY'

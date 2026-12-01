@@ -63,15 +63,16 @@ def test_non_json_response_names_the_rate_limit(monkeypatch):
 
 
 def test_congress_http_retries_transport_errors_and_503(monkeypatch):
-    request = httpx.Request("GET", directory.OPENDATA_PAGE)
+    from common import browser_http
+
     send = Mock(side_effect=[
-        httpx.ReadTimeout("stalled", request=request),
-        httpx.Response(503, request=request),
-        httpx.Response(200, request=request, content=b"official data"),
+        browser_http.TransportError("stalled"),
+        browser_http.Response(503, directory.OPENDATA_PAGE, b"", {}),
+        browser_http.Response(200, directory.OPENDATA_PAGE, b"official data", {}),
     ])
     sleep = Mock()
-    monkeypatch.setattr(transport.httpx, "request", send)
-    monkeypatch.setattr(transport.time, "sleep", sleep)
+    monkeypatch.setattr(browser_http, "_request_once", send)
+    monkeypatch.setattr(browser_http.time, "sleep", sleep)
 
     assert transport.fetch(directory.OPENDATA_PAGE) == b"official data"
     assert send.call_count == 3
@@ -79,10 +80,14 @@ def test_congress_http_retries_transport_errors_and_503(monkeypatch):
 
 
 def test_congress_403_fails_before_parsing_block_page(monkeypatch):
-    request = httpx.Request("GET", directory.OPENDATA_PAGE)
-    send = Mock(return_value=httpx.Response(403, request=request, text="<html>Access Denied</html>"))
-    monkeypatch.setattr(transport.httpx, "request", send)
+    from common import browser_http
+
+    send = Mock(return_value=browser_http.Response(
+        403, directory.OPENDATA_PAGE, b"<html><title>Access Denied</title></html>", {}))
+    monkeypatch.setattr(browser_http, "_request_once", send)
+    monkeypatch.setattr(browser_http.time, "sleep", Mock())
 
     with pytest.raises(RuntimeError, match=r"Congress returned HTTP 403.*opendata/diputados"):
         discover_active_csv_url()
-    send.assert_called_once()
+    # One retry with a fresh session, then the block is reported.
+    assert send.call_count == 2

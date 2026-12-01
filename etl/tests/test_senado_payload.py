@@ -3,6 +3,7 @@ import json
 
 import pytest
 from src.senado import payload, votaciones
+from senado.transport import SenateBlockedError, SenateNotFound
 
 
 XML = """<main><sesion><num_sesion>{number}</num_sesion>
@@ -22,7 +23,7 @@ def exported(tmp_path, monkeypatch):
     def fetch(url):
         fetched.append(url)
         return XML.format(number=votaciones._session_number(url))
-    monkeypatch.setattr(votaciones, "curl_text", fetch)
+    monkeypatch.setattr(payload, "fetch_text", fetch)
     payload.export_payload(tmp_path)
     assert len(fetched) == 2
     return tmp_path
@@ -31,8 +32,9 @@ def exported(tmp_path, monkeypatch):
 def test_payload_round_trip_uses_no_http_or_database(exported, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("offline payload ingestion attempted HTTP or database access")
-    monkeypatch.setattr(votaciones, "curl_text", forbidden)
-    monkeypatch.setattr(votaciones, "curl_status", forbidden)
+    monkeypatch.setattr(payload, "fetch_text", forbidden)
+    monkeypatch.setattr(votaciones, "fetch_text", forbidden)
+    monkeypatch.setattr(votaciones, "fetch_status", forbidden)
     monkeypatch.setattr(votaciones, "get_pg_conn", forbidden)
     loaded = payload.load_payload(exported)
     assert [rows[0].session_number for rows in loaded.values()] == [2, 3]
@@ -66,9 +68,10 @@ def test_payload_rejects_incomplete_or_stale_manifest(exported, change):
 def test_export_does_not_publish_manifest_after_a_block(tmp_path, monkeypatch):
     monkeypatch.setattr(votaciones, "discover_session_vote_urls", lambda: [
         votaciones.BASE + "/legis15/votaciones/ses_1.xml"])
-    monkeypatch.setattr(votaciones, "curl_text", lambda url: "<html>Access Denied</html>")
-    monkeypatch.setattr(votaciones, "curl_status", lambda url: 403)
-    with pytest.raises((ValueError, RuntimeError)):
+    def blocked(url):
+        raise SenateBlockedError("senado.es refused it with its Access Denied page")
+    monkeypatch.setattr(payload, "fetch_text", blocked)
+    with pytest.raises(SenateBlockedError):
         payload.export_payload(tmp_path)
     assert not (tmp_path / "manifest.json").exists()
 
@@ -93,11 +96,13 @@ def test_official_xml_can_have_whitespace_before_declaration():
 def test_export_distinguishes_retired_links_from_blocks(tmp_path, monkeypatch, status):
     urls = [votaciones.BASE + f"/legis15/votaciones/ses_{n}.xml" for n in (1, 2)]
     monkeypatch.setattr(votaciones, "discover_session_vote_urls", lambda: urls)
-    monkeypatch.setattr(votaciones, "curl_status", lambda url: status)
-    monkeypatch.setattr(votaciones, "curl_text", lambda url:
-                        "<html>Not XML</html>" if url == urls[0] else XML.format(number=2))
+    def fetch(url):
+        if url == urls[0]:
+            raise SenateNotFound(url) if status == 404 else SenateBlockedError("Access Denied")
+        return XML.format(number=2)
+    monkeypatch.setattr(payload, "fetch_text", fetch)
     if status == 403:
-        with pytest.raises(RuntimeError, match="HTTP 403"):
+        with pytest.raises(SenateBlockedError):
             payload.export_payload(tmp_path)
         assert not (tmp_path / "manifest.json").exists()
     else:
@@ -107,11 +112,20 @@ def test_export_distinguishes_retired_links_from_blocks(tmp_path, monkeypatch, s
         assert list(payload.load_payload(tmp_path)) == [urls[1]]
 
 
+def test_export_refuses_a_served_document_that_does_not_parse(tmp_path, monkeypatch):
+    url = votaciones.BASE + "/legis15/votaciones/ses_2.xml"
+    monkeypatch.setattr(votaciones, "discover_session_vote_urls", lambda: [url])
+    monkeypatch.setattr(payload, "fetch_text", lambda url: "<html>Not XML")
+    with pytest.raises(RuntimeError, match="Senate export failed"):
+        payload.export_payload(tmp_path)
+    assert not (tmp_path / "manifest.json").exists()
+
+
 def test_official_session_without_votes_is_valid(tmp_path, monkeypatch):
     url = votaciones.BASE + "/legis15/votaciones/ses_10.xml"
     xml = "<main><sesion><num_sesion>10</num_sesion><fecha_sesion>25/01/2024</fecha_sesion><diario_sesiones>13</diario_sesiones></sesion></main>"
     monkeypatch.setattr(votaciones, "discover_session_vote_urls", lambda: [url])
-    monkeypatch.setattr(votaciones, "curl_text", lambda url: xml)
+    monkeypatch.setattr(payload, "fetch_text", lambda url: xml)
     payload.export_payload(tmp_path)
     assert payload.load_payload(tmp_path) == {url: []}
 

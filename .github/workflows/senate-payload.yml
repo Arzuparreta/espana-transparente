@@ -20,23 +20,22 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r etl/requirements-core.txt
       - name: Check catalog links that do not return XML
         env:
           PYTHONPATH: etl/src
         run: |
           python3 - <<'PY'
-          import subprocess
-          from common.http_headers import curl_header_args
+          from senado.transport import fetch_status
           for number in (1, 2, 10, 60, 61, 9999):
               url = f"https://www.senado.es/legis15/votaciones/ses_{number}.xml"
-              response = subprocess.run(
-                  ["curl", "-sSL", "--compressed", "--max-time", "20",
-                   *curl_header_args(), "-w", "\\nHTTP_STATUS=%{http_code}", url],
-                  capture_output=True, text=True, encoding='iso-8859-1', timeout=25)
-              print(url, response.stdout[-30:], response.stdout[:1000], flush=True)
+              print(url, fetch_status(url), flush=True)
           PY
 
   export:
@@ -48,8 +47,8 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: etl/requirements.txt
-      - run: pip install -r etl/requirements.txt
+          cache-dependency-path: etl/requirements-core.txt
+      - run: pip install -r etl/requirements-core.txt
       - name: Fetch and parse every published session
         working-directory: etl
         env:

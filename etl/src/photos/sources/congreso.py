@@ -1,26 +1,17 @@
 """Congreso official source: downloads the official portrait via cod_parlamentario."""
 
-import time
 from typing import Optional
 
 from ..validate import PhotoValidationError, download_with_final_url, to_webp_square
 from .base import PhotoSource, PoliticianRow, SourceMatch
 
-REQUEST_DELAY = 1.5  # CLAUDE.md: do not lower this for congreso.es
 
 
 class CongresoOficialSource:
     name = "congreso_oficial"
     priority = 1
 
-    def __init__(self) -> None:
-        self._last_request_at: float = 0.0
-
-    def _throttle(self) -> None:
-        elapsed = time.monotonic() - self._last_request_at
-        if elapsed < REQUEST_DELAY:
-            time.sleep(REQUEST_DELAY - elapsed)
-        self._last_request_at = time.monotonic()
+    # Request spacing for congreso.es (1.5 s) is enforced by common.browser_http.
 
     def find(self, politician: PoliticianRow) -> Optional[SourceMatch]:
         if not politician.cod_parlamentario:
@@ -30,9 +21,8 @@ class CongresoOficialSource:
             "https://www.congreso.es/docu/imgweb/diputados/"
             f"{politician.cod_parlamentario}_{legislature_number}.jpg"
         )
-        self._throttle()
         try:
-            downloaded = download_with_final_url(url)
+            downloaded = download_with_final_url(url, browser=True)
             normalized = to_webp_square(downloaded.data)
         except PhotoValidationError as exc:
             print(f"[congreso_oficial] {politician.full_name} ({politician.cod_parlamentario}): {exc}")

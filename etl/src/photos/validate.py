@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Optional, Iterable
 
 import httpx
+from common import browser_http
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 MIN_BYTES = 1024            # 1 KB — anything smaller is almost certainly an error page
@@ -45,36 +46,49 @@ def download_with_final_url(
     user_agent: str = "Mozilla/5.0 (compatible; EspanaTransparente/1.0)",
     timeout: float = 30.0,
     extra_headers: dict[str, str] | None = None,
+    browser: bool = False,
 ) -> DownloadResult:
     """Download a photo and return bytes plus the final redirect-resolved URL.
 
-    `extra_headers` lets a source add whatever its portal's front-end demands
-    (senado.es, for one, refuses requests without browser navigation headers).
+    `browser=True` routes the request through `common.browser_http` (Chrome
+    TLS fingerprint, per-host spacing), which congreso.es and senado.es require.
+    `extra_headers` lets a source add whatever its portal's front-end demands.
     """
-    headers = {"User-Agent": user_agent, **(extra_headers or {})}
-    try:
-        with httpx.Client(follow_redirects=True, timeout=timeout,
-                          headers=headers) as client:
-            resp = client.get(url)
-        resp.raise_for_status()
-    except httpx.HTTPError as exc:
-        raise PhotoValidationError(f"download failed: {exc}") from exc
+    if browser:
+        try:
+            response = browser_http.request(
+                url, headers=extra_headers, timeout=timeout, max_bytes=MAX_BYTES,
+                retry_delays=(5,),
+            )
+        except (browser_http.HTTPStatusError, browser_http.TransportError,
+                browser_http.ResponseTooLarge) as exc:
+            raise PhotoValidationError(f"download failed: {exc}") from exc
+        resp_headers, data, final_url = response.headers, response.content, response.url
+    else:
+        headers = {"User-Agent": user_agent, **(extra_headers or {})}
+        try:
+            with httpx.Client(follow_redirects=True, timeout=timeout,
+                              headers=headers) as client:
+                resp = client.get(url)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise PhotoValidationError(f"download failed: {exc}") from exc
+        resp_headers, data, final_url = resp.headers, resp.content, str(resp.url)
 
-    ct = resp.headers.get("content-type", "").lower()
+    ct = resp_headers.get("content-type", "").lower()
     if not any(ct.startswith(p) for p in _OK_PREFIXES):
         raise PhotoValidationError(f"unexpected content-type: {ct!r}")
 
-    data = resp.content
     if len(data) < MIN_BYTES:
         raise PhotoValidationError(f"too small: {len(data)} bytes")
     if len(data) > MAX_BYTES:
         raise PhotoValidationError(f"too large: {len(data)} bytes")
     return DownloadResult(
         data=data,
-        final_url=str(resp.url),
+        final_url=final_url,
         content_type=ct,
-        etag=resp.headers.get("etag"),
-        last_modified=resp.headers.get("last-modified"),
+        etag=resp_headers.get("etag"),
+        last_modified=resp_headers.get("last-modified"),
     )
 
 

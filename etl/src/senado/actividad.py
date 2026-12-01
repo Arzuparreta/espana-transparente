@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 from datetime import date,datetime,timezone
 from urllib.parse import urljoin,urlparse,parse_qs
 from congreso.actividad import SIGNAL,VERSION
-from senado.votaciones import curl_text
+from senado.transport import fetch_text
 
 BASE='https://www.senado.es'
 PAGE=BASE+'/web/relacionesciudadanos/datosabiertos/catalogodatos/index.html?lang=es_ES'
@@ -84,10 +84,10 @@ def decode(payload,entry,checked_at=None):
 def fetch_records():
     records=[];metadata=dict(source='Senado',page_url=PAGE,legislature=15,mapping_version=VERSION,topic='housing',catalogs={},years={},undated=0)
     for kind,url in SOURCES.items():
-        payload=curl_text(url);entries,universe=catalog(payload,kind)
+        payload=fetch_text(url);entries,universe=catalog(payload,kind)
         metadata['catalogs'][kind]=dict(url=url,universe=universe,selected=len(entries),sha256=hashlib.sha256(payload.encode()).hexdigest())
         for entry in entries:
-            row=decode(curl_text(entry['source_url']),entry);records.append(row)
+            row=decode(fetch_text(entry['source_url']),entry);records.append(row)
             if row[4]:metadata['years'][row[4][:4]]=metadata['years'].get(row[4][:4],0)+1
             else:metadata['undated']+=1
     metadata['selected']=len(records);metadata['retrieved_at']=datetime.now(timezone.utc).isoformat()

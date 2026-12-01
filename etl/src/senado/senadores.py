@@ -11,15 +11,14 @@ Rate limiting: 1.5 s between requests (same policy as Congreso scrapers).
 import argparse
 import hashlib
 import re
-import subprocess
-import time
 import psycopg2.extras
 from common.db import get_pg_conn
-from common.http_headers import curl_header_args, looks_like_block_page
+from senado.transport import fetch_text
+from common.legislature import CURRENT_LEGISLATURE, assert_current_legislature_number
 
 BASE_URL = "https://www.senado.es"
 REQUEST_DELAY = 1.5
-LEGISLATURE_NUMBER = 15
+LEGISLATURE_NUMBER = CURRENT_LEGISLATURE
 
 LETTERS = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + ["%c3%91"]  # Ñ URL-encoded
 
@@ -67,20 +66,7 @@ CANONICAL_PARTY_NAMES = {
 
 
 def _fetch(url: str) -> str:
-    result = subprocess.run(
-        ["curl", "-sL", "--compressed", *curl_header_args(), url],
-        capture_output=True, timeout=30
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"curl failed for {url}: {result.stderr.decode()[:200]}")
-    text = result.stdout.decode("utf-8", errors="replace")
-    if looks_like_block_page(text):
-        raise RuntimeError(
-            f"senado.es refused {url} with its Access Denied page — this IP is "
-            "rate-limited or blocked, not a markup change. Wait it out; the "
-            "scrapers already send the browser headers the front-end requires."
-        )
-    return text
+    return fetch_text(url, timeout=30)
 
 
 def _get_meta(html: str, name: str) -> str:
@@ -134,7 +120,6 @@ def scrape_list() -> list[dict]:
     for letter in LETTERS:
         url = f"{BASE_URL}/web/composicionorganizacion/senadores/composicionsenado/consultaordenalfabetico/index.html?id={letter}"
         html = _fetch(url)
-        time.sleep(REQUEST_DELAY)
 
         # Each senator is one <li> holding "NAME  GROUP  type: CONSTITUENCY" and a
         # link to their ficha. Split on <li> first so each entry is matched
@@ -150,6 +135,10 @@ def scrape_list() -> list[dict]:
             if not m:
                 continue
             href, senate_id_num = m.group(1), m.group(2)
+            legis = re.search(r"[?&]legis=(\d+)", href)
+            assert_current_legislature_number(
+                legis.group(1) if legis else None, source=f"Senate alphabetical index {url}"
+            )
             items += 1
             if senate_id_num in seen_ids:
                 continue
@@ -176,7 +165,6 @@ def scrape_ficha(path: str) -> dict:
     """Fetch individual senator page; return dict of meta-tag values."""
     url = f"{BASE_URL}{path}"
     html = _fetch(url)
-    time.sleep(REQUEST_DELAY)
 
     photo_m = re.search(r'<img[^>]*src="(https://www\.senado\.es/legis\d+/senadores/fotos/[^"]+)"', html)
 
@@ -348,33 +336,44 @@ def run(dry_run: bool = False) -> None:
         row = cur.fetchone()
         party_id = row[0] if row else None
 
-        # Politician upsert — only touch photo_url on insert (same policy as diputados.py)
-        cur.execute("""
-            INSERT INTO politicians
-                (congress_id, senate_id, first_name, last_name, full_name, photo_url, raw_data)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (congress_id) DO UPDATE SET
-                senate_id = EXCLUDED.senate_id,
-                first_name = EXCLUDED.first_name,
-                last_name = EXCLUDED.last_name,
-                full_name = EXCLUDED.full_name,
-                raw_data = EXCLUDED.raw_data,
-                updated_at = now()
-        """, (
-            cid, senate_id_num, first_name, last_name, full_name,
-            photo_url,
-            psycopg2.extras.Json({
-                "sexo": ficha["sexo"],
-                "tipo_procedencia": tipo,
-                "procedencia": procedencia,
-                "grupo_parlamentario": grupo,
-                "partido": partido,
-                "senate_id_num": senate_id_num,
-            }),
-        ))
-
-        cur.execute("SELECT id FROM politicians WHERE congress_id = %s", (cid,))
-        pol_id = cur.fetchone()[0]
+        # Politician upsert. The official Senate id1 is the identity: the
+        # name-derived congress_id slug changes whenever the ficha spells a
+        # name differently, and keying on it inserted a second row for a
+        # senator who already exists (unique violation on senate_id). Only
+        # touch photo_url on insert (same policy as diputados.py).
+        raw_data = psycopg2.extras.Json({
+            "sexo": ficha["sexo"],
+            "tipo_procedencia": tipo,
+            "procedencia": procedencia,
+            "grupo_parlamentario": grupo,
+            "partido": partido,
+            "senate_id_num": senate_id_num,
+        })
+        cur.execute("SELECT id FROM politicians WHERE senate_id = %s", (senate_id_num,))
+        existing = cur.fetchone()
+        if existing:
+            pol_id = existing[0]
+            cur.execute("""
+                UPDATE politicians SET
+                    first_name = %s, last_name = %s, full_name = %s,
+                    raw_data = %s, updated_at = now()
+                WHERE id = %s
+            """, (first_name, last_name, full_name, raw_data, pol_id))
+        else:
+            cur.execute("""
+                INSERT INTO politicians
+                    (congress_id, senate_id, first_name, last_name, full_name, photo_url, raw_data)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (congress_id) DO UPDATE SET
+                    senate_id = EXCLUDED.senate_id,
+                    first_name = EXCLUDED.first_name,
+                    last_name = EXCLUDED.last_name,
+                    full_name = EXCLUDED.full_name,
+                    raw_data = EXCLUDED.raw_data,
+                    updated_at = now()
+                RETURNING id
+            """, (cid, senate_id_num, first_name, last_name, full_name, photo_url, raw_data))
+            pol_id = cur.fetchone()[0]
 
         # Membership upsert — chamber='senate'
         cur.execute("""

@@ -147,13 +147,26 @@ def test_parse_senate_session_vote_xml():
     assert votation.votes[-1].absent is True
 
 
-def test_fetch_senate_session_votations_skips_malformed_xml(monkeypatch):
+def test_fetch_senate_session_votations_refuses_malformed_xml(monkeypatch):
+    import pytest
+
     monkeypatch.setattr(
-        "src.senado.votaciones.curl_text",
+        "src.senado.votaciones.fetch_text",
         lambda url: "<main><sesion></main>",
     )
 
-    assert fetch_senate_session_votations("https://www.senado.es/bad.xml", attempts=1) == []
+    with pytest.raises(RuntimeError, match="does not parse"):
+        fetch_senate_session_votations("https://www.senado.es/bad.xml", attempts=1)
+
+
+def test_fetch_senate_session_votations_treats_404_as_unpublished(monkeypatch):
+    from senado.transport import SenateNotFound
+
+    def missing(url):
+        raise SenateNotFound(url)
+    monkeypatch.setattr("src.senado.votaciones.fetch_text", missing)
+
+    assert fetch_senate_session_votations("https://www.senado.es/legis15/votaciones/ses_27.xml") == []
 
 
 def test_run_fails_when_no_session_file_parses(monkeypatch):
@@ -239,7 +252,7 @@ class _FakeVotesConn:
 
 
 def _fake_status(published: set[int], blocked: set[int] = frozenset()):
-    def status(url, delay=0):
+    def status(url):
         n = int(url.rsplit("ses_", 1)[1].split(".")[0])
         if n in blocked:
             return 403
@@ -252,8 +265,8 @@ def test_discovery_probes_past_a_stale_catalog(monkeypatch):
     from src.senado import votaciones as mod
 
     catalog = "".join(f'<a href="/legis15/votaciones/ses_{n}.xml">' for n in range(1, 61))
-    monkeypatch.setattr(mod, "curl_text", lambda url, delay=0: catalog)
-    monkeypatch.setattr(mod, "curl_status", _fake_status(set(range(1, 84))))
+    monkeypatch.setattr(mod, "fetch_text", lambda url: catalog)
+    monkeypatch.setattr(mod, "fetch_status", _fake_status(set(range(1, 84))))
 
     urls = mod.discover_session_vote_urls()
 
@@ -267,8 +280,8 @@ def test_discovery_raises_when_probe_is_blocked(monkeypatch):
 
     from src.senado import votaciones as mod
 
-    monkeypatch.setattr(mod, "curl_text", lambda url, delay=0: '<a href="/legis15/votaciones/ses_60.xml">')
-    monkeypatch.setattr(mod, "curl_status", _fake_status(set(range(1, 84)), blocked={61}))
+    monkeypatch.setattr(mod, "fetch_text", lambda url: '<a href="/legis15/votaciones/ses_60.xml">')
+    monkeypatch.setattr(mod, "fetch_status", _fake_status(set(range(1, 84)), blocked={61}))
 
     with pytest.raises(RuntimeError, match="blocked"):
         mod.discover_session_vote_urls()
@@ -277,9 +290,9 @@ def test_discovery_raises_when_probe_is_blocked(monkeypatch):
 def test_discovery_tolerates_a_single_gap(monkeypatch):
     from src.senado import votaciones as mod
 
-    monkeypatch.setattr(mod, "curl_text", lambda url, delay=0: "")
+    monkeypatch.setattr(mod, "fetch_text", lambda url: "")
     published = set(range(1, 84)) - {40}
-    monkeypatch.setattr(mod, "curl_status", _fake_status(published))
+    monkeypatch.setattr(mod, "fetch_status", _fake_status(published))
 
     urls = mod.discover_session_vote_urls()
 
@@ -287,20 +300,3 @@ def test_discovery_tolerates_a_single_gap(monkeypatch):
     assert urls[-1].endswith("/ses_83.xml")
 
 
-def test_status_probe_uses_compressed_get_with_production_headers(monkeypatch):
-    from types import SimpleNamespace
-    from src.senado import votaciones as mod
-    from common.http_headers import curl_header_args
-
-    commands = []
-    def request(command, **kwargs):
-        commands.append(command)
-        return SimpleNamespace(stdout="200", returncode=0)
-    monkeypatch.setattr(mod.subprocess, "run", request)
-    assert mod.curl_status("https://www.senado.es/legis15/votaciones/ses_61.xml", delay=0) == 200
-    command = commands[0]
-    assert "--compressed" in command
-    assert "-I" not in command and "--head" not in command
-    headers = curl_header_args()
-    offset = command.index(headers[0])
-    assert command[offset:offset + len(headers)] == headers

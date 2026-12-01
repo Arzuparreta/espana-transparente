@@ -126,7 +126,6 @@ def test_scrape_ficha_offline(monkeypatch):
         return SAMPLE_HTML + '<img src="https://www.senado.es/legis15/senadores/fotos/S15001.jpg"/>'
 
     monkeypatch.setattr(mod, "_fetch", fake_fetch)
-    monkeypatch.setattr(mod, "time", type("T", (), {"sleep": staticmethod(lambda x: None)})())
 
     result = mod.scrape_ficha("/web/fichasenador/index.html?id1=99999&legis=15")
     assert result["nombre"] == "FRANCISCO JAVIER ARENAS BOCANEGRA"
@@ -136,36 +135,18 @@ def test_scrape_ficha_offline(monkeypatch):
     assert result["photo_url"] == "https://www.senado.es/legis15/senadores/fotos/S15001.jpg"
 
 
-# ── request headers (regression: senado.es 403 from datacenter IPs) ──────────
+# ── transport (regression: senado.es 403s non-browser TLS fingerprints) ─────
 
-def test_curl_header_args_carries_sec_fetch():
-    """senado.es only serves content when the request looks like a navigation.
-
-    Plain curl (any User-Agent) gets a 403 "Access Denied" from Akamai when the
-    caller is a datacenter IP; adding the Sec-Fetch-* set is what unblocks it.
-    """
-    from common.http_headers import curl_header_args
-
-    args = curl_header_args()
-    rendered = dict(
-        arg.split(": ", 1) for flag, arg in zip(args[::2], args[1::2]) if flag == "-H"
-    )
-    assert rendered["Sec-Fetch-Mode"] == "navigate"
-    assert rendered["Sec-Fetch-Dest"] == "document"
-    assert rendered["Sec-Fetch-Site"] == "none"
-    assert "Chrome" in rendered["User-Agent"]
-
-
-def test_senado_scrapers_use_shared_headers():
-    """All three Senate scrapers must go through the same header set."""
+def test_senado_scrapers_use_the_shared_browser_transport():
+    """Every Senate scraper must go through senado.transport, never raw curl."""
     import inspect
 
-    from senado import bajas, senadores, votaciones
+    from senado import actividad, bajas, payload, senadores, votaciones
 
-    for module in (senadores, bajas, votaciones):
+    for module in (senadores, bajas, votaciones, actividad, payload):
         source = inspect.getsource(module)
-        assert "curl_header_args()" in source, module.__name__
-        assert 'f"User-Agent: {UA}"' not in source, module.__name__
+        assert "from senado.transport import" in source, module.__name__
+        assert "subprocess" not in source, module.__name__
 
 
 # ── scrape_list parsing ──────────────────────────────────────────────────────
@@ -265,13 +246,13 @@ def test_block_page_is_recognised():
     Both surface as "the parser found nothing", but only one is a code problem,
     and saying which saves the next person the investigation.
     """
-    from common.http_headers import looks_like_block_page
+    from common.browser_http import looks_like_block_page
 
     assert looks_like_block_page(_BLOCK_PAGE) is True
 
 
 def test_real_page_is_not_mistaken_for_a_block():
-    from common.http_headers import looks_like_block_page
+    from common.browser_http import looks_like_block_page
 
     real = "<html><body>" + ("<li>ABDESELAM AL LAL, ABDELHAKIM</li>" * 200) + "</body></html>"
     assert looks_like_block_page(real) is False
@@ -279,22 +260,22 @@ def test_real_page_is_not_mistaken_for_a_block():
 
 def test_long_page_quoting_the_phrase_is_not_a_block():
     """The denial body is tiny; a real page merely quoting it must pass."""
-    from common.http_headers import looks_like_block_page
+    from common.browser_http import looks_like_block_page
 
     article = "<html><body>" + ("x" * 5000) + "Access Denied</body></html>"
     assert looks_like_block_page(article) is False
 
 
 def test_fetch_raises_a_specific_error_when_blocked(monkeypatch):
-    import subprocess as sp
+    from unittest.mock import Mock
 
+    from common import browser_http
     from senado import senadores as mod
+    from senado import transport
 
-    class _R:
-        returncode = 0
-        stdout = _BLOCK_PAGE.encode()
-        stderr = b""
-
-    monkeypatch.setattr(sp, "run", lambda *a, **kw: _R())
+    monkeypatch.setattr(transport.time, "sleep", lambda s: None)
+    monkeypatch.setattr(browser_http, "_request_once", Mock(return_value=browser_http.Response(
+        status=403, url="https://www.senado.es/web/anything", content=_BLOCK_PAGE.encode(), headers={})))
     with pytest.raises(RuntimeError, match="Access Denied page"):
         mod._fetch("https://www.senado.es/web/anything")
+

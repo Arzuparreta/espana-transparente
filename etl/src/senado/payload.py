@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+from senado.transport import SenateNotFound, fetch_text
+
 
 def _parse_session_xml(xml, url, number):
     from . import votaciones as votes
@@ -45,17 +47,17 @@ def export_payload(directory):
         number = votes._session_number(url)
         print(f"Fetching {url}", flush=True)
         try:
-            xml = votes.curl_text(url)
-            parsed = _parse_session_xml(xml, url, number)
-        except (ET.ParseError, RuntimeError, ValueError) as exc:
-            status = votes.curl_status(url)
-            if status != 404:
-                raise RuntimeError(f"Senate export failed at {url}: HTTP {status}; {exc}") from exc
+            xml = fetch_text(url)
+        except SenateNotFound:
             # The official catalog includes retired links such as ses_1.xml.
-            # Record confirmed 404s, while every 403 remains a failure.
+            # Record confirmed 404s; every other failure (403 included) raises.
             not_found.append(url)
             print(f"Official catalog link returns HTTP 404: {url}", flush=True)
             continue
+        try:
+            parsed = _parse_session_xml(xml, url, number)
+        except (ET.ParseError, ValueError) as exc:
+            raise RuntimeError(f"Senate export failed at {url}: {exc}") from exc
         data = xml.encode("utf-8")
         filename = f"ses_{number}.xml"
         (target / filename).write_bytes(data)

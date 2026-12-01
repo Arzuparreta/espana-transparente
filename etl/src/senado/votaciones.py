@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import re
-import subprocess
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -23,9 +22,9 @@ from dataclasses import dataclass
 
 import psycopg2.extras
 from common.db import get_pg_conn
-from common.http_headers import curl_header_args, looks_like_block_page
 from common.etl_runs import finish_run, start_run
 from common.utils import normalize_name
+from senado.transport import REQUEST_DELAY, SenateNotFound, fetch_status, fetch_text
 
 BASE = "https://www.senado.es"
 CATALOG_URL = f"{BASE}/web/ficopendataservlet?tipoFich=14&legis=15"
@@ -33,7 +32,6 @@ OPEN_DATA_CATALOG_URL = (
     f"{BASE}/web/relacionesciudadanos/datosabiertos/catalogodatos/"
     "sesionesplenariascd/votacionescd/index.html"
 )
-REQUEST_DELAY = 1.5
 # Session numbers are contiguous, so the first missing number past the last
 # published one marks the end. Two in a row guards against a one-off hiccup.
 MISSING_SESSIONS_TO_STOP = 2
@@ -124,81 +122,6 @@ class SenateUnmatchedVote:
     vote: str
     seat: str | None
     source_url: str
-
-
-def _curl_text_once(url: str, delay: float) -> str:
-    if delay:
-        time.sleep(delay)
-    result = subprocess.run(
-        ["curl", "-sL", "--compressed", "--connect-timeout", "10", "--max-time", "45",
-         *curl_header_args(), url],
-        capture_output=True,
-        timeout=60,
-        check=True,
-    )
-    raw = result.stdout
-    text = None
-    for enc in ("utf-8", "iso-8859-1", "windows-1252", "latin1"):
-        try:
-            text = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    if text is None:
-        text = raw.decode("utf-8", errors="replace")
-    if looks_like_block_page(text):
-        raise RuntimeError(
-            f"senado.es refused {url} with its Access Denied page — this IP is "
-            "rate-limited or blocked, not a markup change. Wait it out; the "
-            "scrapers already send the browser headers the front-end requires."
-        )
-    return text
-
-
-def curl_text(url: str, delay: float = REQUEST_DELAY) -> str:
-    for attempt in range(1, 4):
-        try:
-            return _curl_text_once(url, delay)
-        except (RuntimeError, subprocess.SubprocessError) as exc:
-            if attempt == 3:
-                raise
-            print(f"Senate request {attempt}/3 failed at {url}: {exc}; retrying this URL", flush=True)
-            time.sleep(5 * attempt)
-
-
-def _curl_status_once(url: str, delay: float) -> int:
-    # GET, not HEAD: from the VPS runner Akamai answers HEAD on /legisNN/ with
-    # 403 even when GET is served, and a 403 used to read as "no such session".
-    if delay:
-        time.sleep(delay)
-    result = subprocess.run(
-        ["curl", "-sL", "--compressed", "--connect-timeout", "10", "--max-time", "45",
-         "-o", "/dev/null", "-w", "%{http_code}", *curl_header_args(), url],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=True,
-    )
-    try:
-        return int(result.stdout.strip()[-3:])
-    except ValueError:
-        return 0
-
-
-def curl_status(url: str, delay: float = REQUEST_DELAY) -> int:
-    for attempt in range(1, 4):
-        try:
-            status = _curl_status_once(url, delay)
-            if status not in (0, 403, 429) and status < 500:
-                return status
-        except subprocess.SubprocessError:
-            if attempt == 3:
-                raise
-            status = 0
-        if attempt < 3:
-            print(f"Senate probe {attempt}/3 at {url}: HTTP {status}; retrying this URL", flush=True)
-            time.sleep(5 * attempt)
-    return status
 
 
 def parse_senate_date_label(label: str | None) -> str | None:
@@ -299,7 +222,7 @@ def discover_static_session_xml_urls(
     session_number = from_session
     while max_session is None or session_number <= max_session:
         url = f"{BASE}/legis{legis}/votaciones/ses_{session_number}.xml"
-        status = curl_status(url)
+        status = fetch_status(url)
         if status == 200:
             urls.append(url)
             missing = 0
@@ -325,11 +248,11 @@ def discover_session_vote_urls(
     max_session: int | None = None,
     limit: int | None = None,
 ) -> list[str]:
-    html = curl_text(OPEN_DATA_CATALOG_URL, delay=0)
+    html = fetch_text(OPEN_DATA_CATALOG_URL)
     urls = parse_open_data_catalog_links(html, legis=legis)
 
     if not urls:
-        catalog = curl_text(f"{BASE}/web/ficopendataservlet?tipoFich=14&legis={legis}", delay=0)
+        catalog = fetch_text(f"{BASE}/web/ficopendataservlet?tipoFich=14&legis={legis}")
         try:
             sessions = parse_session_catalog(catalog)
             urls = [_absolute_url(s.vote_xml_path) for s in sessions if s.vote_xml_path]
@@ -380,7 +303,7 @@ def parse_initiative_vote_index(xml_text: str) -> list[tuple[str, str, str | Non
 
 def discover_initiative_indexes(legis: int = 15, limit: int | None = None) -> list[str]:
     """Walk tipoFich=9 catalog and collect tipoFich=12 index URLs."""
-    catalog = curl_text(f"{BASE}/web/ficopendataservlet?tipoFich=9&legis={legis}", delay=0)
+    catalog = fetch_text(f"{BASE}/web/ficopendataservlet?tipoFich=9&legis={legis}")
     urls = re.findall(
         rf"ficopendataservlet\?legis={legis}&tipoFich=12&tipoEx=(\d+)&numEx=(\d+)",
         catalog,
@@ -493,9 +416,19 @@ def parse_senate_session_vote_xml(xml_text: str, source_url: str) -> list[Senate
 
 
 def fetch_senate_session_votations(url: str, attempts: int = 3) -> list[SenateVotation]:
+    """Fetch and parse one session export.
+
+    The official catalog links some sessions that were never published
+    (ses_1, ses_27, ses_29, ses_36 answer HTTP 404); those have no votes. A
+    document that is served but does not parse is a source change and raises.
+    """
     last_error: ET.ParseError | None = None
     for attempt in range(1, attempts + 1):
-        xml = curl_text(url)
+        try:
+            xml = fetch_text(url)
+        except SenateNotFound:
+            print(f"  official catalog link returns HTTP 404, no votes published: {url}")
+            return []
         try:
             return parse_senate_session_vote_xml(xml, source_url=url)
         except ET.ParseError as exc:
@@ -505,10 +438,7 @@ def fetch_senate_session_votations(url: str, attempts: int = 3) -> list[SenateVo
                     f"  warning: malformed Senate XML at {url} "
                     f"({exc}); retrying {attempt}/{attempts}"
                 )
-                continue
-
-    print(f"  warning: skipping malformed Senate XML at {url}: {last_error}")
-    return []
+    raise RuntimeError(f"Senate XML at {url} does not parse: {last_error}")
 
 
 # The XML has names, not person IDs. Each exception must be independently

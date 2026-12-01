@@ -366,7 +366,7 @@ def test_senado_source_sends_browser_headers(monkeypatch):
     senado_source.SenadoOficialSource().find(_senator_row())
 
     assert seen["extra_headers"]["Sec-Fetch-Dest"] == "image"
-    assert "Chrome" in seen["user_agent"]
+    assert seen["browser"] is True
 
 
 # ── wikidata index backoff ───────────────────────────────────────────────────

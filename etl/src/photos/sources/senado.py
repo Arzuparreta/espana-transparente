@@ -6,16 +6,13 @@ pull those bytes into our own versioned Storage pipeline so senators get the
 same responsive variants as deputies. Until then the frontend falls back to the
 senado.es URL directly, which works for visitors but is unoptimized.
 
-senado.es sits behind Akamai and refuses datacenter traffic on the static
-`/legisNN/senadores/fotos/` path even with full browser headers, so this source
-is expected to be unavailable from the VPS runner. `CIRCUIT_BREAK_AFTER`
+senado.es sits behind Akamai, which refuses clients without a browser TLS
+fingerprint; downloads go through `common.browser_http`. `CIRCUIT_BREAK_AFTER`
 consecutive network failures retire it for the rest of the run rather than
 letting it re-fail once per senator: a blocked source is one fact, not 191.
 """
 
 from typing import Optional
-
-from common.http_headers import BROWSER_UA
 
 from ..validate import PhotoValidationError, download_with_final_url, to_webp_square
 from .base import PhotoSource, PoliticianRow, SourceMatch
@@ -25,7 +22,6 @@ CIRCUIT_BREAK_AFTER = 3
 
 IMAGE_HEADERS = {
     "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-    "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
     "Referer": "https://www.senado.es/",
     "Sec-Fetch-Dest": "image",
     "Sec-Fetch-Mode": "no-cors",
@@ -50,7 +46,7 @@ class SenadoOficialSource:
 
         try:
             downloaded = download_with_final_url(
-                url, user_agent=BROWSER_UA, extra_headers=IMAGE_HEADERS
+                url, extra_headers=IMAGE_HEADERS, browser=True
             )
             normalized = to_webp_square(downloaded.data)
         except PhotoValidationError as exc:
