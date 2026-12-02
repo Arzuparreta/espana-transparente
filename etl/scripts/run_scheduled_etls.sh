@@ -113,13 +113,12 @@ run_weekly_core() {
     run_self_tracked_pipeline "kohesio.fondos_ue" python -m src.kohesio.fondos_ue
   fi
   run_pipeline "territorio.municipios" python -m src.territorio.municipios
-  # senado.es (Akamai) re-blocks this IP for a while after the long member crawl;
-  # the vote probe needs only a few requests, so it runs before that burst.
+  # senado.es (Akamai) briefly refuses bursts; the vote crawl runs before the
+  # long member crawl. An operator can still hand over an exported payload.
   if [[ -n "${SENATE_PAYLOAD_DIRECTORY:-}" && -s "${SENATE_PAYLOAD_DIRECTORY}/manifest.json" ]]; then
     run_self_tracked_pipeline "senado.votaciones" python -m src.senado.votaciones \
       --from-directory "${SENATE_PAYLOAD_DIRECTORY}"
   else
-    echo "::warning title=Senate payload missing::Falling back to a direct fetch"
     run_self_tracked_pipeline "senado.votaciones" python -m src.senado.votaciones
   fi
   run_pipeline "senado.senadores" python -m src.senado.senadores

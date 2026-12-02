@@ -1,72 +1,32 @@
 name: Senate official XML payload
 
+# Validates Senate vote ingestion end to end after a change to the Senate
+# pipelines: export every published session to a checksummed payload, ingest
+# it, and verify production row by row. Runs on the VPS runner, the same
+# network the weekly batch fetches from (GitHub-hosted IPs are intermittently
+# refused by the senado.es Akamai edge).
+
 on:
-  workflow_call:
   push:
     branches: [main]
     paths:
       - etl/src/senado/**
+      - etl/src/common/browser_http.py
       - .github/workflows/senate-payload.yml
-  pull_request:
-    branches: [main]
-    paths:
-      - etl/src/senado/**
-      - etl/tests/test_senado_payload.py
-      - .github/workflows/senate-payload.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: senate-payload
+  cancel-in-progress: false
+
 jobs:
-  probe:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - run: pip install -r etl/requirements-core.txt
-      - name: Check catalog links that do not return XML
-        env:
-          PYTHONPATH: etl/src
-        run: |
-          python3 - <<'PY'
-          from senado.transport import fetch_status
-          for number in (1, 2, 10, 60, 61, 9999):
-              url = f"https://www.senado.es/legis15/votaciones/ses_{number}.xml"
-              print(url, fetch_status(url), flush=True)
-          PY
-
-  export:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: etl/requirements-core.txt
-      - run: pip install -r etl/requirements-core.txt
-      - name: Fetch and parse every published session
-        working-directory: etl
-        env:
-          PYTHONPATH: src
-        run: python -m src.senado.votaciones --export-directory "${{ runner.temp }}/senate-votes"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: senate-votes-${{ github.run_id }}
-          path: ${{ runner.temp }}/senate-votes
-          if-no-files-found: error
-          retention-days: 3
-
-  ingest:
-    name: Validate Senate ingestion after integration
-    needs: export
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  validate:
+    name: Export, ingest and verify official Senate votes
     runs-on: [self-hosted, linux, x64, espana-transparente]
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: etl
@@ -76,10 +36,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup-etl
-      - uses: actions/download-artifact@v4
-        with:
-          name: senate-votes-${{ github.run_id }}
-          path: ${{ runner.temp }}/senate-votes-${{ github.run_id }}
+      - name: Fetch and parse every published session
+        run: python -m src.senado.votaciones --export-directory "${{ runner.temp }}/senate-votes-${{ github.run_id }}"
       - name: Ingest the complete verified official payload
         run: python -m src.senado.votaciones --from-directory "${{ runner.temp }}/senate-votes-${{ github.run_id }}"
       - name: Verify production voting sessions against the official payload
